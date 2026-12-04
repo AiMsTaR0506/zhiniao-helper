@@ -38,6 +38,8 @@ public sealed class AccountRunner : IEngine
     public event Action? StatusChanged;
     public event Action? NameChanged;
     public event Action<string, string>? TitleChanged;
+    /// <summary>跨天时“暂停接管”被强制恢复成自动，通知界面把按钮同步成“自动切换：开”。</summary>
+    public event Action? AutoForcedOn;
 
     private readonly Action<string> _log;
     private SemaphoreSlim _gate = new(1, 1);
@@ -228,6 +230,11 @@ public sealed class AccountRunner : IEngine
     private DateTime _ptsSaveAt = DateTime.MinValue;
     private bool _todayStopped;
     private DateTime _harvestWaitAt = DateTime.MinValue;
+
+    // 跨天判定用“进程内看到的日期”，不依赖状态文件（启动时状态文件会被刷新成当天，靠它判断不了跨夜）
+    private string _dayStamp = DateTime.Now.ToString("yyyy-MM-dd");
+    private readonly DateTime _born = DateTime.Now;
+    private bool _rolloverTested;
     private static string StopPath => Path.Combine(AppContext.BaseDirectory, "neiqin-stop.json");
     private static string PoolPath => Path.Combine(AppContext.BaseDirectory, "neiqin-pool.json");
     public double MonthPoints => _ptsMonth;
@@ -1697,6 +1704,10 @@ public sealed class AccountRunner : IEngine
             Log($"DBG 小节{sections.Count} 播放器{(hasPlayer ? "有" : "无")} ready={ready} {cur:0}/{dur:0} 暂停={paused} 结束={ended} ifr={ifrN}/{ifrVid} {Trim(courseName, 12)}");
         }
 
+        // URL 类课件（目录每章挂着“URL”徽标，封面 + 「立即学习」）：点开链接平台就记“已学”，
+        // 没有视频也没有翻页，必须排在图文逻辑前面认领，否则会两套逻辑来回抢
+        if (ready == 0 && fv is null && ifrVid == 0 && await UrlDocStepAsync(courseName)) return;
+
         // 图文/混合课件（封面 + “立即学习”，进去是十几张图要一张张翻，最后弹“求评价”）：
         // 没有视频播放器也要能学，走专门的翻页逻辑
         if (ready == 0 && fv is null && ifrVid == 0)
@@ -2116,6 +2127,205 @@ public sealed class AccountRunner : IEngine
                 r.GetProperty("vid").GetInt32() == 1);
         }
         catch { return null; }
+    }
+
+    // ---------------- URL 类课件 ----------------
+    // 目录里每章前面是“URL”徽标，中间是封面 + 红色「立即学习」。点一下就会开外链（12371.cn 之类），
+    // 平台当场把这一章记成“已学”，不看时长也不用评价。所以按章节挨个点过去就学完了。
+    private bool _urlMode;
+    private int _urlIdx = -1;
+    private int _urlPhase;              // 0 选章节 / 1 点立即学习 / 2 核对
+    private int _urlTries;
+    private DateTime _urlAt = DateTime.MinValue;
+    private DateTime _urlProbeAt = DateTime.MinValue;
+    private UrlProbe? _urlCache;
+    private readonly HashSet<int> _urlSkip = new();
+
+    private sealed record UrlProbe(List<string> Titles, List<bool> Done, int Learn);
+
+    private const string UrlProbeJs = """
+        (function () {
+          try {
+            var body = document.body ? (document.body.innerText || '') : '';
+            if (body.indexOf('目录') < 0) return JSON.stringify({ n: 0 });
+            var cand = Array.prototype.slice.call(document.querySelectorAll('span,div,em,i'));
+            var marks = cand.filter(function (e) {
+              return e.offsetParent !== null && (e.innerText || e.textContent || '').trim() === 'URL';
+            });
+            if (marks.length === 0) return JSON.stringify({ n: 0 });
+            var titles = [], done = [];
+            marks.forEach(function (m) {
+              var row = m.parentElement || m;
+              var s = ((row.innerText || row.textContent || '') + '').replace(/\s+/g, ' ').trim();
+              var title = s.replace(/^URL\s*/, '').replace(/\s*已学\s*$/, '').trim();
+              if (!title && row.parentElement) {
+                var row2 = row.parentElement;
+                var s2 = ((row2.innerText || row2.textContent || '') + '').replace(/\s+/g, ' ').trim();
+                title = s2.replace(/^URL\s*/, '').replace(/\s*已学\s*$/, '').trim();
+                s = s2;
+              }
+              if (!title || title.length > 80) return;
+              titles.push(title);
+              done.push(/已学/.test(s) ? 1 : 0);
+            });
+            var learn = cand.some(function (e) {
+              return e.offsetParent !== null && (e.innerText || '').trim() === '立即学习';
+            }) ? 1 : 0;
+            return JSON.stringify({ n: titles.length, titles: titles, done: done, learn: learn });
+          } catch (e) { return JSON.stringify({ n: 0 }); }
+        })()
+        """;
+
+    private UrlProbe? ParseUrlProbe(string raw)
+    {
+        var s = JsonSerializer.Deserialize<string>(raw) ?? "";
+        if (s.Length < 5) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(s);
+            var r = doc.RootElement;
+            var n = r.TryGetProperty("n", out var nn) ? nn.GetInt32() : 0;
+            if (n <= 0) return null;
+            var titles = new List<string>();
+            var done = new List<bool>();
+            if (r.TryGetProperty("titles", out var ts) && ts.ValueKind == JsonValueKind.Array)
+                foreach (var t in ts.EnumerateArray()) titles.Add(t.GetString() ?? "");
+            if (r.TryGetProperty("done", out var ds) && ds.ValueKind == JsonValueKind.Array)
+                foreach (var d in ds.EnumerateArray()) done.Add(d.GetInt32() == 1);
+            if (titles.Count == 0 || titles.Count != done.Count) return null;
+            var learn = r.TryGetProperty("learn", out var l) ? l.GetInt32() : 0;
+            return new UrlProbe(titles, done, learn);
+        }
+        catch { return null; }
+    }
+
+    private async Task<UrlProbe?> ProbeUrlDocAsync()
+    {
+        if (Web.CoreWebView2 is null) return null;
+        if (_urlCache is not null && (DateTime.Now - _urlProbeAt).TotalSeconds < 2) return _urlCache;
+        _urlProbeAt = DateTime.Now;
+        _urlCache = ParseUrlProbe(await RunJsText(UrlProbeJs));
+        return _urlCache;
+    }
+
+    /// <summary>点目录里第 idx 章（按标题文本定位，点击行本身）。</summary>
+    private Task UrlPickJs(string title)
+    {
+        var lit = JsonSerializer.Serialize(title);
+        return RunJs($$"""
+            (function () {
+              try {
+                var t = {{lit}};
+                var sp = Array.prototype.slice.call(document.querySelectorAll('span')).filter(function (e) {
+                  return (e.textContent || '').trim() === t;
+                })[0];
+                if (!sp) return 'nospan';
+                var row = sp.parentElement && sp.parentElement.parentElement ? sp.parentElement.parentElement : sp.parentElement;
+                row.click();
+                return 'ok';
+              } catch (e) { return 'err'; }
+            })()
+            """);
+    }
+
+    private const string UrlLearnClickJs = """
+        (function () {
+          try {
+            window.__znOpen = window.__znOpen || window.open;
+            window.open = function () { return null; };      // 不真开外链窗口，避免满屏弹窗
+            var b = Array.prototype.slice.call(document.querySelectorAll('span,button,div')).filter(function (e) {
+              return e.offsetParent !== null && (e.innerText || '').trim() === '立即学习';
+            })[0];
+            if (!b) return 'nobtn';
+            (b.closest('button') || b.parentElement || b).click();
+            return 'ok';
+          } catch (e) { return 'err'; }
+        })()
+        """;
+
+    private void ResetUrlState()
+    {
+        _urlMode = false;
+        _urlIdx = -1;
+        _urlPhase = 0;
+        _urlTries = 0;
+        _urlAt = DateTime.MinValue;
+        _urlCache = null;
+        _urlSkip.Clear();
+    }
+
+    /// <summary>返回 true 表示这一步由 URL 课件逻辑接管（调用方直接 return）。</summary>
+    private async Task<bool> UrlDocStepAsync(string courseName)
+    {
+        var probe = await ProbeUrlDocAsync();
+        if (probe is null) return false;
+
+        if (!_urlMode)
+        {
+            _urlMode = true;
+            _urlIdx = -1; _urlPhase = 0; _urlTries = 0;
+            Log($"URL-DOC 《{Trim(courseName, 16)}》 链接类课件，{probe.Titles.Count} 章（点开链接即记已学）");
+        }
+
+        var pending = -1;
+        for (var i = 0; i < probe.Titles.Count; i++)
+            if (!probe.Done[i] && !_urlSkip.Contains(i)) { pending = i; break; }
+
+        if (pending < 0)
+        {
+            Log($"URL-DONE 《{Trim(courseName, 16)}》 {probe.Titles.Count} 章全部点完");
+            ResetUrlState();
+            FinishCourse(courseName);
+            return true;
+        }
+
+        if (_urlIdx != pending) { _urlIdx = pending; _urlPhase = 0; }
+
+        if (_urlPhase == 0)
+        {
+            await Task.Delay(Rnd(400, 1100));
+            await UrlPickJs(probe.Titles[pending]);
+            _urlPhase = 1;
+            _urlAt = DateTime.Now;
+            Log($"URL-PICK 第 {pending + 1}/{probe.Titles.Count} 章《{Trim(probe.Titles[pending], 24)}》");
+            return true;
+        }
+
+        if (_urlPhase == 1)
+        {
+            if (probe.Learn != 1)
+            {
+                if ((DateTime.Now - _urlAt).TotalSeconds > 6) { _urlPhase = 2; _urlAt = DateTime.Now; }
+                return true;
+            }
+            await Task.Delay(Rnd(300, 900));
+            var r = JsonSerializer.Deserialize<string>(await RunJsText(UrlLearnClickJs)) ?? "";
+            _urlPhase = 2;
+            _urlAt = DateTime.Now;
+            Log($"URL-OPEN 第 {pending + 1}/{probe.Titles.Count} 章 点「立即学习」{r}");
+            return true;
+        }
+
+        // 核对：徽标后面出现“已学”就算这一章过
+        if (probe.Done[pending])
+        {
+            Log($"URL-CH-DONE 第 {pending + 1}/{probe.Titles.Count} 章 已学");
+            _urlIdx = -1; _urlPhase = 0; _urlTries = 0;
+            await Task.Delay(Rnd(1200, 3200));
+            return true;
+        }
+        if ((DateTime.Now - _urlAt).TotalSeconds > 12)
+        {
+            _urlTries++;
+            _urlPhase = 0;
+            if (_urlTries >= 3)
+            {
+                _urlSkip.Add(pending);
+                Log($"URL-FAIL 第 {pending + 1}/{probe.Titles.Count} 章 点了三次都没记已学，先跳过");
+                _urlIdx = -1; _urlPhase = 0; _urlTries = 0;
+            }
+        }
+        return true;
     }
 
     /// <summary>返回 (探测结果, 是否来自内嵌 iframe)。iframe 里的坐标要加上 iframe 的位置才是窗口坐标。</summary>
@@ -2555,6 +2765,7 @@ public sealed class AccountRunner : IEngine
             _mixedAt = DateTime.MinValue;
             _imgMode = false;
             _imgAt = DateTime.MinValue;
+            ResetUrlState();
             BackToList();
             return;
         }
@@ -2570,6 +2781,7 @@ public sealed class AccountRunner : IEngine
         _mixedAt = DateTime.MinValue;
         _imgMode = false;
         _imgAt = DateTime.MinValue;
+        ResetUrlState();
         BackToList();
     }
 
@@ -2599,6 +2811,7 @@ public sealed class AccountRunner : IEngine
         _coursePtsBase = -1;
         _imgMode = false;
         _imgAt = DateTime.MinValue;
+        ResetUrlState();
         BackToList();
     }
 
@@ -2785,14 +2998,29 @@ public sealed class AccountRunner : IEngine
     {
         try
         {
-            // 跨天：今日积分归零重算（程序常驻过夜时必须处理，否则第二天一开始就显示“已达标”）
-            if (_state is not null && _state.Date != DateTime.Now.ToString("yyyy-MM-dd"))
+            // 自检：NEIQIN_ROLLOVER_TEST=1 时启动 25 秒后假装“昨天”，走一遍跨夜流程
+            if (!_rolloverTested && Environment.GetEnvironmentVariable("NEIQIN_ROLLOVER_TEST") == "1"
+                && (DateTime.Now - _born).TotalSeconds > 25)
             {
-                Log($"DAY-ROLLOVER 日期变到 {DateTime.Now:yyyy-MM-dd}，今日积分清零重算");
-                _state.Date = DateTime.Now.ToString("yyyy-MM-dd");
-                _state.Accounts.Clear();
-                _day = new DayState();
-                _state.Accounts[SlotKey] = _day;
+                _rolloverTested = true;
+                _dayStamp = DateTime.Now.AddDays(-1).ToString("yyyy-MM-dd");
+                Log("ROLLOVER-TEST 模拟跨夜（NEIQIN_ROLLOVER_TEST=1）");
+            }
+
+            // 跨天：今日积分归零重算 + 自动接着学（程序常驻过夜时必须处理）
+            var nowDay = DateTime.Now.ToString("yyyy-MM-dd");
+            if (_dayStamp != nowDay)
+            {
+                var wasStopped = _todayStopped;
+                Log($"DAY-ROLLOVER 日期变到 {nowDay}，今日积分清零重算");
+                _dayStamp = nowDay;
+                if (_state is not null)
+                {
+                    _state.Date = nowDay;
+                    _state.Accounts.Clear();
+                    _day = new DayState();
+                    _state.Accounts[SlotKey] = _day;
+                }
                 _ptsBase = -1;
                 _coursePtsBase = -1;
                 _ptsMovedAt = DateTime.MinValue;
@@ -2804,6 +3032,33 @@ public sealed class AccountRunner : IEngine
                 }
                 SaveState();
                 StatusChanged?.Invoke();
+
+                // 0 点后自动开始学习：把昨晚的残留状态全清掉，回课程中心从头开一门
+                if (_searchAllMode) EndSearchAll();      // 昨夜没搜完的搜课任务就此收尾，别挡着学习
+                ResetMixedState();
+                _active = null;
+                _leftTicks = 0;
+                _imgMode = false;
+                _noPlayerTicks = 0;
+                _harvestWaitAt = DateTime.Now;
+                // 昨夜没扫完的栏目 / 没搜完的关键词就此打断，先学课，缺课再补
+                _colStage = 0;
+                _colDone = true;
+                _searchStage = 0;
+                _poolLoaded = false;
+                Log("MIDNIGHT-RESUME 0 点已过，自动接着学" + (wasStopped ? "（昨天已停学）" : ""));
+                // 用户要求：即使白天按了「暂停接管」，0 点之后也要自己开始学
+                if (!Auto)
+                {
+                    Auto = true;
+                    Log("AUTO-ON 0 点后强制恢复自动学习（之前是暂停接管状态）");
+                    StatusChanged?.Invoke();
+                    AutoForcedOn?.Invoke();
+                }
+                SetStatus(Head() + " · 新的一天，自动开始学习");
+                Navigate(CourseCenterUrl());
+                _navAt = DateTime.Now;
+                return;
             }
             if ((DateTime.Now - _ptsPollAt).TotalSeconds >= 5)
             {
