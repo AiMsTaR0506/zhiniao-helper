@@ -25,6 +25,8 @@ public interface IEngine
     event Action? StatusChanged;
     event Action? NameChanged;
     event Action<string, string>? TitleChanged;
+    /// <summary>跨天把「暂停接管」强制恢复成自动时触发，界面同步按钮状态（外勤引擎不会触发）。</summary>
+    event Action? AutoForcedOn;
 
     Task InitAsync(string? startUrl);
     void Navigate(string url);
