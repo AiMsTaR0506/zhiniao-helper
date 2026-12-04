@@ -2141,6 +2141,19 @@ public sealed class AccountRunner : IEngine
     private UrlProbe? _urlCache;
     private readonly HashSet<int> _urlSkip = new();
 
+    // 章节点完 ≠ 学分拿到手：平台加学分看的是“学习中”状态，不是时长。
+    // 所以点完后留在原地观察当月积分：涨就继续等，连续 UrlWatchIdleMinutes 分钟不涨就算给满了。
+    private bool _urlWatch;
+    private DateTime _urlWatchAt = DateTime.MinValue;
+    private DateTime _urlWatchChkAt = DateTime.MinValue;
+    private DateTime _urlWatchMoveAt = DateTime.MinValue;
+    private double _urlWatchBase = -1;
+
+    /// <summary>URL 课观察积分的最长分钟数（课程标称时长和这个值取小的），防止一门课吃掉一整晚。</summary>
+    private const double UrlWatchMaxMinutes = 30;
+    /// <summary>URL 课连续这么多分钟不涨分，判定这门课的学分给满了，换下一门。</summary>
+    private const double UrlWatchIdleMinutes = 2;
+
     private sealed record UrlProbe(List<string> Titles, List<bool> Done, int Learn);
 
     private const string UrlProbeJs = """
@@ -2252,6 +2265,34 @@ public sealed class AccountRunner : IEngine
         _urlAt = DateTime.MinValue;
         _urlCache = null;
         _urlSkip.Clear();
+        _urlWatch = false;
+        _urlWatchAt = DateTime.MinValue;
+        _urlWatchChkAt = DateTime.MinValue;
+        _urlWatchMoveAt = DateTime.MinValue;
+        _urlWatchBase = -1;
+    }
+
+    /// <summary>
+    /// URL 课观察期收尾：记本课得分 → 标记 Done（本次运行不再回头挑它，否则列表状态滞后会反复重进观察）
+    /// → 不回详情页核对，直接回课程中心换下一门。
+    /// </summary>
+    private bool UrlWatchFinish(string courseName)
+    {
+        var c = _active;
+        if (c is not null)
+        {
+            c.PtsGain = _ptsMonth >= 0 && _coursePtsBase >= 0 ? Math.Max(0, Math.Round(_ptsMonth - _coursePtsBase, 1)) : 0;
+            c.Done = true;
+            c.Skipped = true;
+            Credit(c);
+            Log($"URL-DONE 《{Trim(courseName, 16)}》 学习结束，本课 +{c.PtsGain:0.#} 分");
+            _active = null;
+        }
+        _verify = null;
+        _coursePtsBase = -1;
+        ResetUrlState();
+        BackToList();
+        return true;
     }
 
     /// <summary>返回 true 表示这一步由 URL 课件逻辑接管（调用方直接 return）。</summary>
@@ -2273,9 +2314,52 @@ public sealed class AccountRunner : IEngine
 
         if (pending < 0)
         {
-            Log($"URL-DONE 《{Trim(courseName, 16)}》 {probe.Titles.Count} 章全部点完");
-            ResetUrlState();
-            FinishCourse(courseName);
+            var capMin = Math.Min(_active?.Minutes ?? 15, UrlWatchMaxMinutes);
+            if (!_urlWatch)
+            {
+                _urlWatch = true;
+                _urlWatchAt = DateTime.Now;
+                _urlWatchChkAt = DateTime.Now;
+                _urlWatchMoveAt = DateTime.Now;
+                _urlWatchBase = _ptsMonth;
+                if (_ptsMonth >= 0) _coursePtsBase = _ptsMonth;
+                Log($"URL-WATCH 《{Trim(courseName, 16)}》 {probe.Titles.Count} 章点完，留在这里看还给不给分（最长 {capMin:0} 分钟 / 连续 {UrlWatchIdleMinutes:0} 分钟不涨就换课）");
+                return true;
+            }
+
+            // 读不到积分就没法判断，别死等
+            if (_ptsMonth < 0 && (DateTime.Now - _urlWatchAt).TotalMinutes >= 3)
+            {
+                Log($"URL-WATCH-END 《{Trim(courseName, 16)}》 读不到当月积分，判断不了是否给分，直接换下一门");
+                return UrlWatchFinish(courseName);
+            }
+
+            if ((DateTime.Now - _urlWatchChkAt).TotalSeconds >= 60)
+            {
+                _urlWatchChkAt = DateTime.Now;
+                if (_ptsMonth >= 0)
+                {
+                    if (_urlWatchBase < 0) { _urlWatchBase = _ptsMonth; _urlWatchMoveAt = DateTime.Now; }
+                    else if (_ptsMonth > _urlWatchBase + 0.001)
+                    {
+                        Log($"URL-PTS 《{Trim(courseName, 16)}》 观察中已 +{_ptsMonth - _urlWatchBase:0.#} 分（当月 {_ptsMonth:0.#}）");
+                        _urlWatchBase = _ptsMonth;
+                        _urlWatchMoveAt = DateTime.Now;
+                    }
+                }
+            }
+
+            if ((DateTime.Now - _urlWatchMoveAt).TotalMinutes >= UrlWatchIdleMinutes)
+            {
+                Log($"URL-WATCH-END 《{Trim(courseName, 16)}》 连续 {UrlWatchIdleMinutes:0} 分钟没涨分，这门课给满了，换下一门");
+                return UrlWatchFinish(courseName);
+            }
+
+            if ((DateTime.Now - _urlWatchAt).TotalMinutes >= capMin)
+            {
+                Log($"URL-WATCH-CAP 《{Trim(courseName, 16)}》 已观察 {capMin:0} 分钟（标称 {_active?.Minutes:0.#} 分钟封顶），换下一门");
+                return UrlWatchFinish(courseName);
+            }
             return true;
         }
 
@@ -2823,6 +2907,7 @@ public sealed class AccountRunner : IEngine
     private async Task CheckCoursePointsAsync()
     {
         if (_active is null || _ptsMonth < 0) return;
+        if (_urlWatch) return;      // URL 课自己按观察期判断，别被“20 分钟不涨分”提前踢走
         if (_coursePtsBase < 0)
         {
             _coursePtsBase = _ptsMonth;
