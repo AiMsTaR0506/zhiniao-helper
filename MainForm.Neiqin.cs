@@ -151,8 +151,8 @@ public sealed class MainForm : Form
     private readonly Panel _toolbar;
     private readonly Panel _footer;
 
-    private TextBox _addr = null!;
     private Label _histLabel = null!;
+    private Label? _updTip;
     private FlowLayoutPanel _histFlow = null!;
     private readonly List<SavedAccount> _history = new();
     private ChipButton _autoBtn = null!;
@@ -486,37 +486,21 @@ public sealed class MainForm : Form
             SetAutoAll(false);                 // 先停刷课（手动接管）
             Sel()?.SearchAllCourses();         // 再挨个关键词搜课，搜完写盘
         });
-        _updBtn = Btn($"检查更新 v{Updater.CurrentText}", () => _ = UpdateFlowAsync(true));        _ncSkipBtn = Btn("跳过本课", () => Sel()?.ForceNext());
+        _updBtn = Btn($"检查更新 v{Updater.CurrentText}", () => _ = UpdateFlowAsync(true));
         _jbMapBtn = Btn("学习地图", () => Sel()?.Navigate(ZhiNiaoRunner.Junior.AccountRunner.PortalRoot + ZhiNiaoRunner.Junior.AccountRunner.MapRoute));
+        _ncSkipBtn = Btn("跳过本课", () => Sel()?.ForceNext());
+        _ncSkipBtn.Margin = new Padding(40, 0, 8, 0);   // 地址栏去掉后空出的位置：跳过本课往后挪一点
 
-        // 地址栏（圆角容器包一个无边框输入框）
-        var addrBox = new Panel { Size = new Size(236, 30), Margin = new Padding(4, 0, 8, 0), BackColor = Color.Transparent };
-        addrBox.Paint += (_, e) =>
+        // 更新提示（默认隐藏，发现新版 / 下载完成时冒出来）
+        _updTip = new Label
         {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var r = new Rectangle(0, 0, addrBox.Width - 1, addrBox.Height - 1);
-            using var path = Ui.Round(r, 8);
-            using var fill = new SolidBrush(Ui.Card);
-            e.Graphics.FillPath(fill, path);
-            using var pen = new Pen(Ui.Border);
-            e.Graphics.DrawPath(pen, path);
+            AutoSize = true,
+            Visible = false,
+            ForeColor = Color.FromArgb(0xB4, 0x5F, 0x06),
+            Font = Ui.F(9f),
+            Margin = new Padding(2, 9, 10, 0)
         };
-        _addr = new TextBox
-        {
-            BorderStyle = BorderStyle.None,
-            Font = Ui.F(9.5f),
-            ForeColor = Ui.Sub,
-            BackColor = Ui.Card,
-            Width = 212,
-            Location = new Point(12, 7)
-        };
-        _addr.KeyDown += (_, e) =>
-        {
-            if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; Sel()?.Navigate(_addr.Text.Trim()); }
-        };
-        addrBox.Controls.Add(_addr);
-        flow.Controls.Add(addrBox);
-        Btn("前往", () => Sel()?.Navigate(_addr.Text.Trim()));
+        flow.Controls.Add(_updTip);
 
         _muteBtn = Btn(_allMuted ? "🔇 全部静音" : "🔊 全部有声", () =>
         {
@@ -882,11 +866,45 @@ public sealed class MainForm : Form
             if (!r.Ok) { Log("UPD-CHECK-FAIL " + r.Error); return; }
             if (!r.HasNew) { Log($"UPD-LATEST 已是最新 v{Updater.CurrentText}（远端 {r.Version}）"); return; }
             Log($"UPD-FOUND 发现新版 v{r.Version}（当前 v{Updater.CurrentText}），开始下载");
-            if (!await Updater.DownloadAsync(r.Url, r.Size, Log)) { Log("UPD-DL-FAIL 下载失败，下次启动再试"); return; }
+            Tip($"发现新版 v{r.Version}，后台下载中…");
+            if (_updBtn is not null) { _updBtn.Text = $"下载中 v{r.Version}"; _updBtn.Invalidate(); }
+            if (!await Updater.DownloadAsync(r.Url, r.Size, Log))
+            {
+                Log("UPD-DL-FAIL 下载失败，下次启动再试");
+                Tip($"新版 v{r.Version} 下载失败，下次启动重试");
+                if (_updBtn is not null) { _updBtn.Text = $"检查更新 v{Updater.CurrentText}"; _updBtn.Invalidate(); }
+                return;
+            }
             Log($"UPD-READY 新版 v{r.Version} 已下载，下次启动自动替换；点「检查更新」可立即重启");
             if (_updBtn is not null) { _updBtn.Text = $"重启更新 v{r.Version}"; _updBtn.Invalidate(); }
+            Tip($"新版 v{r.Version} 已下载，重启后生效");
+
+            // 下完就当面问一句，省得用户不知道要重启
+            var ask = MessageBox.Show(this,
+                $"新版 v{r.Version} 已经下载完成。\r\n\r\n现在重启软件并更新吗？\r\n（选“否”也可以，下次打开时会自动变成新版）",
+                "有新版本", MessageBoxButtons.YesNo, MessageBoxIcon.Information, MessageBoxDefaultButton.Button1);
+            if (ask == DialogResult.Yes)
+            {
+                Log($"UPD-APPLY 用户确认重启更新到 v{r.Version}");
+                Updater.SwapAndRestart();
+                await Task.Delay(300);
+                Application.Exit();
+            }
+            else Log("UPD-LATER 用户选择稍后重启，新版本下次启动生效");
         }
         catch (Exception ex) { Log("UPD-ERR " + ex.Message); }
+    }
+
+    private void Tip(string s)
+    {
+        if (_updTip is null) return;
+        try
+        {
+            _updTip.Text = s;
+            _updTip.Visible = !string.IsNullOrEmpty(s);
+            _updTip.Parent?.PerformLayout();
+        }
+        catch { }
     }
 
     private static string? ReadSavedStudyUrl()
@@ -1041,6 +1059,11 @@ public sealed class MainForm : Form
             RefreshHistory();
             if (view == _selected) Text = "知鸟学习助手 · " + runner.Display;
         };
+        // 0 点跨天时把「暂停接管」强制恢复成自动，界面按钮跟着同步
+        runner.AutoForcedOn += () =>
+        {
+            try { BeginInvoke(new Action(() => { if (!_allAuto) SetAutoAll(true); })); } catch { }
+        };
         runner.TitleChanged += (_, t) =>
         {
             if (view == _selected) Text = $"知鸟学习助手 · {runner.Display} · {Trim(t, 50)}";
@@ -1094,7 +1117,6 @@ public sealed class MainForm : Form
         Text = "知鸟学习助手 · " + view.Runner.Display;
         UpdateToday();
         ApplyModeUi();
-        if (view.Runner.Web.CoreWebView2 is not null) _addr.Text = view.Runner.Web.CoreWebView2.Source;
         RefreshHistory();
         if (layout) LayoutAccounts();
     }
