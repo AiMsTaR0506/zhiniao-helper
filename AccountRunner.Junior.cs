@@ -30,6 +30,7 @@ public sealed class AccountRunner : IEngine
     public event Action? StatusChanged;
     public event Action? NameChanged;
     public event Action<string, string>? TitleChanged; // (账号名, 页面标题)
+    public event Action? AutoForcedOn { add { } remove { } }   // 外勤没有跨天强制恢复
 
     private readonly Action<string> _log;
     private SemaphoreSlim _gate = new(1, 1);
