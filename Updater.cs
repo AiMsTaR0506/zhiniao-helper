@@ -38,6 +38,7 @@ internal static class Updater
         public bool HasNew;
         public string Version = "";
         public string Url = "";
+        public long Size;
         public string Notes = "";
     }
 
@@ -65,6 +66,7 @@ internal static class Updater
                     if (string.Equals(name, AssetName, StringComparison.OrdinalIgnoreCase))
                     {
                         r.Url = a.TryGetProperty("browser_download_url", out var u) ? u.GetString() ?? "" : "";
+                        r.Size = a.TryGetProperty("size", out var sz) && sz.ValueKind == JsonValueKind.Number ? sz.GetInt64() : 0;
                         break;
                     }
                 }
@@ -81,30 +83,80 @@ internal static class Updater
         }
     }
 
-    /// <summary>下载到 ZhiNiaoAll.new.exe（先写 .part，成功再改名，避免半个 exe）。</summary>
-    public static async Task<bool> DownloadAsync(string url)
+    /// <summary>下载到 ZhiNiaoAll.new.exe（先写 .part，成功再改名，避免半个 exe）。
+    /// 优先用系统自带 curl.exe：GitHub 资产会 302 到 Azure，.NET HttpClient 在国内线路常常收不到数据。</summary>
+    public static async Task<bool> DownloadAsync(string url, long expected, Action<string>? log = null)
+    {
+        var part = PendingPath + ".part";
+        try { if (File.Exists(part)) File.Delete(part); } catch { }
+        try { if (File.Exists(PendingPath)) File.Delete(PendingPath); } catch { }
+
+        var ok = await TryCurlAsync(url, part, expected, log) || await TryHttpAsync(url, part, expected, log);
+        if (!ok)
+        {
+            try { File.Delete(part); } catch { }
+            return false;
+        }
+        try
+        {
+            File.Move(part, PendingPath, true);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static bool SizeOk(string part, long expected)
+    {
+        var len = new FileInfo(part).Length;
+        return expected > 0 ? len == expected : len > 20L * 1024 * 1024;
+    }
+
+    private static async Task<bool> TryCurlAsync(string url, string part, long expected, Action<string>? log)
     {
         try
         {
-            var part = PendingPath + ".part";
-            using (var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) })
+            var psi = new ProcessStartInfo("curl.exe",
+                $"-L --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1800 -sS -o \"{part}\" \"{url}\"")
+            { UseShellExecute = false, CreateNoWindow = true };
+            var p = Process.Start(psi);
+            if (p is null) return false;
+            var timer = new System.Threading.Timer(_ =>
             {
-                http.DefaultRequestHeaders.UserAgent.ParseAdd("ZhiNiaoAll-Updater");
-                using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
-                resp.EnsureSuccessStatusCode();
-                await using var fs = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
-                await resp.Content.CopyToAsync(fs);
-            }
-            if (!File.Exists(part) || new FileInfo(part).Length < 20 * 1024 * 1024) return false;   // 明显不完整
-            if (File.Exists(PendingPath)) File.Delete(PendingPath);
-            File.Move(part, PendingPath);
-            return true;
+                try
+                {
+                    if (!File.Exists(part)) return;
+                    var mb = new FileInfo(part).Length / 1048576.0;
+                    log?.Invoke($"UPD-DL {mb:0.0}MB" + (expected > 0 ? $" / {expected / 1048576.0:0.0}MB" : ""));
+                }
+                catch { }
+            }, null, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30));
+            await p.WaitForExitAsync();
+            timer.Dispose();
+            if (p.ExitCode != 0) { log?.Invoke("UPD-DL curl 退出码 " + p.ExitCode); return false; }
+            return SizeOk(part, expected);
         }
-        catch
+        catch { return false; }
+    }
+
+    private static async Task<bool> TryHttpAsync(string url, string part, long expected, Action<string>? log)
+    {
+        try
         {
-            try { File.Delete(PendingPath + ".part"); } catch { }
-            return false;
+            using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = true })
+            {
+                Timeout = TimeSpan.FromMinutes(20),
+                DefaultRequestVersion = System.Net.HttpVersion.Version11,
+                DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower
+            };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("ZhiNiaoAll-Updater");
+            using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            resp.EnsureSuccessStatusCode();
+            await using var fs = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 81920, true);
+            await resp.Content.CopyToAsync(fs);
+            await fs.FlushAsync();
+            return SizeOk(part, expected);
         }
+        catch (Exception ex) { log?.Invoke("UPD-DL http 失败 " + ex.Message); return false; }
     }
 
     public static bool PendingReady => File.Exists(PendingPath) && (FileVersion(PendingPath) ?? new Version(0, 0, 0)) > Current;
