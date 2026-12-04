@@ -14,9 +14,9 @@
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
     <AssemblyName>ZhiNiaoAll</AssemblyName>
     <RootNamespace>ZhiNiaoRunner</RootNamespace>
-    <Version>1.2.5</Version>
-    <FileVersion>1.2.5.0</FileVersion>
-    <AssemblyVersion>1.2.5.0</AssemblyVersion>
+    <Version>1.2.7</Version>
+    <FileVersion>1.2.7.0</FileVersion>
+    <AssemblyVersion>1.2.7.0</AssemblyVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -24,6 +24,8 @@
   </ItemGroup>
 
 </Project>
+
+
 
 
 
