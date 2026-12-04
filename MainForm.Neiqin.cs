@@ -173,7 +173,9 @@ public sealed class MainForm : Form
     private AccountView? _selected;
     private bool _fullscreen;
     private bool _allMuted = true;
-    private bool _allAuto = true;
+    // 启动默认“暂停接管”：程序起来只登录、不自动刷课，等用户点「▶ 恢复接管」
+    // （唯一的例外是跨过 0 点——那时会自动恢复，见 runner 的 DAY-ROLLOVER 逻辑）
+    private bool _allAuto;
     private bool _searchAllSelfTest;
     private Rectangle _restoreBounds;
 
@@ -513,10 +515,11 @@ public sealed class MainForm : Form
         });
         _muteBtn.Toggle = true; _muteBtn.On = _allMuted;
 
-        _autoBtn = Btn("自动切换：开", () => SetAutoAll(!_allAuto));
+        _autoBtn = Btn(_allAuto ? "自动切换：开" : "自动切换：关", () => SetAutoAll(!_allAuto));
         _autoBtn.Toggle = true; _autoBtn.On = _allAuto;
 
-        _pauseBtn = Btn("⏸ 暂停接管", () => SetAutoAll(!_allAuto), 0, primary: true);
+        _pauseBtn = Btn(_allAuto ? "⏸ 暂停接管" : "▶ 恢复接管", () => SetAutoAll(!_allAuto), 0, primary: true);
+        _pauseBtn.Toggle = true; _pauseBtn.On = !_allAuto;
 
         Btn("＋ 添加账号", AddAccount, 0, primary: true);
 
@@ -1230,7 +1233,8 @@ public sealed class MainForm : Form
         _autoBtn.Text = on ? "自动切换：开" : "自动切换：关";
         _autoBtn.Toggle = true; _autoBtn.On = on;
         _autoBtn.Invalidate();
-        _pauseBtn.Text = on ? "⏸ 暂停接管" : "▶ 继续自动";
+        _pauseBtn.Text = on ? "⏸ 暂停接管" : "▶ 恢复接管";
+        _pauseBtn.Toggle = true; _pauseBtn.On = !on;
         _pauseBtn.Invalidate();
         foreach (var a in _accounts) a.Runner.Auto = on;
         Log(on ? "AUTO-ALL ON · 恢复自动学习" : "AUTO-ALL OFF · 已暂停，手动接管");
