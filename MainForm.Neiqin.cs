@@ -882,7 +882,7 @@ public sealed class MainForm : Form
             if (!r.Ok) { Log("UPD-CHECK-FAIL " + r.Error); return; }
             if (!r.HasNew) { Log($"UPD-LATEST 已是最新 v{Updater.CurrentText}（远端 {r.Version}）"); return; }
             Log($"UPD-FOUND 发现新版 v{r.Version}（当前 v{Updater.CurrentText}），开始下载");
-            if (!await Updater.DownloadAsync(r.Url)) { Log("UPD-DL-FAIL 下载失败，下次启动再试"); return; }
+            if (!await Updater.DownloadAsync(r.Url, r.Size, Log)) { Log("UPD-DL-FAIL 下载失败，下次启动再试"); return; }
             Log($"UPD-READY 新版 v{r.Version} 已下载，下次启动自动替换；点「检查更新」可立即重启");
             if (_updBtn is not null) { _updBtn.Text = $"重启更新 v{r.Version}"; _updBtn.Invalidate(); }
         }
