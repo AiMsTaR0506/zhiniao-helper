@@ -161,6 +161,7 @@ public sealed class MainForm : Form
     private Label _todayLabel = null!;
     private ChipButton _muteBtn = null!;
     private ChipButton _ncCourseBtn = null!, _ncPoolBtn = null!, _ncSkipBtn = null!, _jbMapBtn = null!;
+    private ChipButton _startAtBtn = null!;
     private Label _emptyHint = null!;
     private ChipButton _zoomBtn = null!;
     private ChipButton _exitFs = null!;
@@ -492,6 +493,23 @@ public sealed class MainForm : Form
         _jbMapBtn = Btn("学习地图", () => Sel()?.Navigate(ZhiNiaoRunner.Junior.AccountRunner.PortalRoot + ZhiNiaoRunner.Junior.AccountRunner.MapRoute));
         _ncSkipBtn = Btn("跳过本课", () => Sel()?.ForceNext());
         _ncSkipBtn.Margin = new Padding(40, 0, 8, 0);   // 地址栏去掉后空出的位置：跳过本课往后挪一点
+
+        // 每天几点自动开始学习（默认 12:00，到点自动开学，暂停接管也挡不住）
+        _startAtBtn = Btn($"开学 {AccountRunner.StartAtText}", () =>
+        {
+            var s = Microsoft.VisualBasic.Interaction.InputBox(
+                "每天几点开始自动学习？\r\n\r\n24 小时制，可填 12:00、08:30 或 0800。\r\n不设置时默认 12:00 开启。",
+                "设置开学时间", AccountRunner.StartAtText);
+            if (string.IsNullOrWhiteSpace(s)) return;
+            if (!AccountRunner.TrySetStartAt(s, out var err))
+            {
+                MessageBox.Show(err, "开学时间");
+                return;
+            }
+            _startAtBtn.Text = $"开学 {AccountRunner.StartAtText}";
+            _startAtBtn.Invalidate();
+            Log($"START-AT 开学时间设为 {AccountRunner.StartAtText}，每天到点自动开始学习");
+        });
 
         // 更新提示（默认隐藏，发现新版 / 下载完成时冒出来）
         _updTip = new Label
@@ -1223,6 +1241,7 @@ public sealed class MainForm : Form
         _ncCourseBtn.Visible = sel is not null && !junior;
         _ncPoolBtn.Visible = sel is not null && !junior;
         _ncSkipBtn.Visible = sel is not null && !junior;
+        _startAtBtn.Visible = sel is not null && !junior;
         _jbMapBtn.Visible = sel is not null && junior;
     }
 
