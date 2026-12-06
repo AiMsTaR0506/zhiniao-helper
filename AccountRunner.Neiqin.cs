@@ -231,6 +231,97 @@ public sealed class AccountRunner : IEngine
     private bool _todayStopped;
     private DateTime _harvestWaitAt = DateTime.MinValue;
 
+    // ---------------- 每日开学时间（默认 12:00） ----------------
+    // 用户可自己设置每天几点开始自动学习；不设置就是 12:00。
+    // 跨天（0 点）后不立刻开学，等到设定时间再自动开始；一天只自动开一次。
+    private static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "neiqin-config.json");
+    private static TimeSpan _startAt = new(12, 0, 0);
+    private static bool _cfgLoaded;
+    private static readonly object _cfgLock = new();
+
+    public static event Action? StartAtChanged;
+
+    public static TimeSpan StartAt
+    {
+        get { EnsureConfig(); lock (_cfgLock) return _startAt; }
+    }
+
+    public static string StartAtText
+    {
+        get { var t = StartAt; return $"{t.Hours:00}:{t.Minutes:00}"; }
+    }
+
+    private sealed class ConfigFile
+    {
+        public string StartAt { get; set; } = "12:00";
+    }
+
+    private static void EnsureConfig()
+    {
+        if (_cfgLoaded) return;
+        lock (_cfgLock)
+        {
+            if (_cfgLoaded) return;
+            _cfgLoaded = true;
+            try
+            {
+                if (File.Exists(ConfigPath))
+                {
+                    var c = JsonSerializer.Deserialize<ConfigFile>(File.ReadAllText(ConfigPath));
+                    if (c is not null && TryParseHhmm(c.StartAt, out var t)) _startAt = t;
+                }
+            }
+            catch { }
+        }
+    }
+
+    /// <summary>接受 12:00 / 8:30 / 8.30 / 0800 / 12 这几种写法。</summary>
+    private static bool TryParseHhmm(string s, out TimeSpan t)
+    {
+        t = default;
+        if (string.IsNullOrWhiteSpace(s)) return false;
+        s = s.Trim().Replace('：', ':').Replace('.', ':');
+        if (System.Text.RegularExpressions.Regex.IsMatch(s, @"^\d{3,4}$"))
+            s = s.PadLeft(4, '0').Insert(2, ":");
+        else if (System.Text.RegularExpressions.Regex.IsMatch(s, @"^\d{1,2}$"))
+            s += ":00";
+        var m = System.Text.RegularExpressions.Regex.Match(s, @"^(\d{1,2}):(\d{1,2})$");
+        if (!m.Success) return false;
+        var h = int.Parse(m.Groups[1].Value);
+        var mi = int.Parse(m.Groups[2].Value);
+        if (h > 23 || mi > 59) return false;
+        t = new TimeSpan(h, mi, 0);
+        return true;
+    }
+
+    /// <summary>设置开学时间并写盘。</summary>
+    public static bool TrySetStartAt(string text, out string error)
+    {
+        EnsureConfig();
+        if (!TryParseHhmm(text, out var t))
+        {
+            error = "时间格式不对，请填 24 小时制的 HH:mm，例如 12:00 或 08:30";
+            return false;
+        }
+        lock (_cfgLock)
+        {
+            _startAt = t;
+            try
+            {
+                File.WriteAllText(ConfigPath,
+                    JsonSerializer.Serialize(new ConfigFile { StartAt = $"{t.Hours:00}:{t.Minutes:00}" },
+                        new JsonSerializerOptions { WriteIndented = true }));
+            }
+            catch (Exception ex) { error = "写配置失败：" + ex.Message; return false; }
+        }
+        error = "";
+        StartAtChanged?.Invoke();
+        return true;
+    }
+
+    /// <summary>已经按设定时间自动开过学的日期（yyyy-MM-dd）。一天只自动开一次。</summary>
+    private string _autoStartDate = "";
+
     // 跨天判定用“进程内看到的日期”，不依赖状态文件（启动时状态文件会被刷新成当天，靠它判断不了跨夜）
     private string _dayStamp = DateTime.Now.ToString("yyyy-MM-dd");
     private readonly DateTime _born = DateTime.Now;
@@ -316,6 +407,9 @@ public sealed class AccountRunner : IEngine
         DebugPort = debugPort;
         _log = log;
         Web.Dock = DockStyle.Fill;
+        // 启动时程序默认是「暂停接管」；如果此刻已经过了开学时间，今天就不再自动开，
+        // 需要手动点「恢复接管」；如果还没到点，等到点会自动开始。
+        _autoStartDate = DateTime.Now.TimeOfDay >= StartAt ? DateTime.Now.ToString("yyyy-MM-dd") : "";
     }
 
     private void Log(string msg) => _log($"[{Name}] {msg}");
@@ -937,10 +1031,46 @@ public sealed class AccountRunner : IEngine
         })()
         """;
 
+    /// <summary>
+    /// 到了用户设定的开学时间（默认 12:00）就自动开始学习。
+    /// 每天只触发一次；已经手动「恢复接管」的不重复打扰；暂停接管也挡不住。
+    /// </summary>
+    private void CheckStartAt()
+    {
+        var today = DateTime.Now.ToString("yyyy-MM-dd");
+        if (_autoStartDate == today) return;
+        if (DateTime.Now.TimeOfDay < StartAt) return;
+        _autoStartDate = today;
+        if (Auto)
+        {
+            Log($"AUTO-SKIP 已到开学时间 {StartAtText}，但已经在学，不重复触发");
+            return;
+        }
+        if (_searchAllMode) EndSearchAll();
+        ResetMixedState();
+        _active = null;
+        _leftTicks = 0;
+        _imgMode = false;
+        _noPlayerTicks = 0;
+        _harvestWaitAt = DateTime.Now;
+        _colStage = 0;
+        _colDone = true;
+        _searchStage = 0;
+        _poolLoaded = false;
+        Auto = true;
+        Log($"AUTO-ON 到达开学时间 {StartAtText}，自动开始学习");
+        StatusChanged?.Invoke();
+        AutoForcedOn?.Invoke();
+        SetStatus(Head() + $" · 已到开学时间 {StartAtText}，自动开始学习");
+        Navigate(CourseCenterUrl());
+        _navAt = DateTime.Now;
+    }
+
     private async Task EngineStep()
     {
         if (Web.CoreWebView2 is null) return;
         HookFrames();
+        CheckStartAt();          // 到点自动开学，放在登录检查之前，登录失效时也能切过去
         await ReadNickAsync();
         var url = CurrentUrl;
         if (IsLogin(url) || await IsLoginUiAsync())
@@ -3131,16 +3261,28 @@ public sealed class AccountRunner : IEngine
                 _colDone = true;
                 _searchStage = 0;
                 _poolLoaded = false;
-                Log("MIDNIGHT-RESUME 0 点已过，自动接着学" + (wasStopped ? "（昨天已停学）" : ""));
-                // 用户要求：即使白天按了「暂停接管」，0 点之后也要自己开始学
-                if (!Auto)
+                Log("MIDNIGHT-RESUME 0 点已过，新的一天开始" + (wasStopped ? "（昨天已停学）" : ""));
+
+                // 开学时间可自己设置（默认 12:00）：0 点不立刻开学，等到设定时间再自动开始。
+                // 一天只自动开一次；已经手动「恢复接管」的话到点也不重复触发。
+                if (DateTime.Now.TimeOfDay >= StartAt)
                 {
-                    Auto = true;
-                    Log("AUTO-ON 0 点后强制恢复自动学习（之前是暂停接管状态）");
-                    StatusChanged?.Invoke();
-                    AutoForcedOn?.Invoke();
+                    _autoStartDate = DateTime.Now.ToString("yyyy-MM-dd");
+                    Log($"AUTO-ON 跨天时已过开学时间 {StartAtText}，立即开始学习");
+                    if (!Auto)
+                    {
+                        Auto = true;
+                        StatusChanged?.Invoke();
+                        AutoForcedOn?.Invoke();
+                    }
+                    SetStatus(Head() + " · 新的一天，自动开始学习");
                 }
-                SetStatus(Head() + " · 新的一天，自动开始学习");
+                else
+                {
+                    _autoStartDate = "";
+                    Log($"AUTO-WAIT 等 {StartAtText} 自动开始学习（现在是 {DateTime.Now:HH:mm}）");
+                    SetStatus(Head() + $" · 等待 {StartAtText} 自动开学");
+                }
                 Navigate(CourseCenterUrl());
                 _navAt = DateTime.Now;
                 return;
