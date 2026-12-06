@@ -20,7 +20,7 @@ internal static class Program
         // 自检用：只弹「开学时间」设置窗，方便核对界面（正常运行时不会走这里）
         if (Environment.GetEnvironmentVariable("ZHINIAO_PREVIEW_STARTAT") == "1")
         {
-            try { ZhiNiaoRunner.Neiqin.StartAtDialog.Prompt(null, "12:00"); }
+            try { ZhiNiaoRunner.Neiqin.StartAtDialog.Prompt(null, "00:00"); }
             catch (Exception ex)
             {
                 try { File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "preview-err.txt"), ex.ToString()); } catch { }
