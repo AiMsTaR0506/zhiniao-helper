@@ -134,11 +134,11 @@ internal sealed class StartAtDialog : Form
     }
 
     private readonly Field _hour, _minute;
-    public string Result { get; private set; } = "12:00";
+    public string Result { get; private set; } = "00:00";
 
     private StartAtDialog(string current)
     {
-        var hm = (current ?? "12:00").Split(':');
+        var hm = (current ?? "00:00").Split(':');
         var h = hm.Length > 0 && int.TryParse(hm[0], out var hv) ? Math.Clamp(hv, 0, 23) : 12;
         var m = hm.Length > 1 && int.TryParse(hm[1], out var mv) ? Math.Clamp(mv, 0, 59) : 0;
 
@@ -164,7 +164,7 @@ internal sealed class StartAtDialog : Form
 
         var sub = new Label
         {
-            Text = "每天到这个时间自动开始学习（默认 12:00，暂停接管也挡不住）",
+            Text = "每天到这个时间自动开始学习（默认 00:00，暂停接管也挡不住）",
             Font = U.F(9f),
             ForeColor = U.Sub,
             BackColor = Color.Transparent,
