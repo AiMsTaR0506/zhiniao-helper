@@ -7,7 +7,7 @@ Windows 桌面端小工具，用 WebView2 打开知鸟平台，按「每天 200 
 
 两种方式任选其一：
 
-- **安装包（推荐）**：到 [Releases](../../releases/latest) 下载 `知鸟学习助手_安装包_vX.Y.Z.exe` 双击安装。默认装到
+- **安装包（推荐）**：到 [Releases](../../releases/latest) 下载 `ZhiNiaoHelper-Setup-X.Y.Z.exe` 双击安装。默认装到
   `%LOCALAPPDATA%\Programs\知鸟学习助手`，不需要管理员权限，装完自动创建桌面与开始菜单快捷方式；
   若检测到旧目录（`D:\DOUBAO\zhiniaoxuexi\知鸟学习助手` 或桌面同名文件夹）里有登录数据，会自动迁移过来。
 - **绿色版**：下载 `ZhiNiaoAll.exe`，放到一个固定目录双击运行即可（免安装）。
