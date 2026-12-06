@@ -231,11 +231,11 @@ public sealed class AccountRunner : IEngine
     private bool _todayStopped;
     private DateTime _harvestWaitAt = DateTime.MinValue;
 
-    // ---------------- 每日开学时间（默认 12:00） ----------------
-    // 用户可自己设置每天几点开始自动学习；不设置就是 12:00。
+    // ---------------- 每日开学时间（默认 00:00） ----------------
+    // 用户可自己设置每天几点开始自动学习；不设置就是 00:00。
     // 跨天（0 点）后不立刻开学，等到设定时间再自动开始；一天只自动开一次。
     private static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "neiqin-config.json");
-    private static TimeSpan _startAt = new(12, 0, 0);
+    private static TimeSpan _startAt = new(0, 0, 0);
     private static bool _cfgLoaded;
     private static readonly object _cfgLock = new();
 
@@ -253,7 +253,7 @@ public sealed class AccountRunner : IEngine
 
     private sealed class ConfigFile
     {
-        public string StartAt { get; set; } = "12:00";
+        public string StartAt { get; set; } = "00:00";
     }
 
     private static void EnsureConfig()
@@ -1032,7 +1032,7 @@ public sealed class AccountRunner : IEngine
         """;
 
     /// <summary>
-    /// 到了用户设定的开学时间（默认 12:00）就自动开始学习。
+    /// 到了用户设定的开学时间（默认 00:00）就自动开始学习。
     /// 每天只触发一次；已经手动「恢复接管」的不重复打扰；暂停接管也挡不住。
     /// </summary>
     private void CheckStartAt()
@@ -3263,7 +3263,7 @@ public sealed class AccountRunner : IEngine
                 _poolLoaded = false;
                 Log("MIDNIGHT-RESUME 0 点已过，新的一天开始" + (wasStopped ? "（昨天已停学）" : ""));
 
-                // 开学时间可自己设置（默认 12:00）：0 点不立刻开学，等到设定时间再自动开始。
+                // 开学时间可自己设置（默认 00:00）：0 点不立刻开学，等到设定时间再自动开始。
                 // 一天只自动开一次；已经手动「恢复接管」的话到点也不重复触发。
                 if (DateTime.Now.TimeOfDay >= StartAt)
                 {
