@@ -28,7 +28,7 @@ public sealed class AccountRunner : IEngine
     public double DailyTargetPoints { get; set; } = 200;
 
     /// <summary>一门课连续这么多分钟没有任何积分增长，就判定“白学”，拉黑换课。</summary>
-    public int NoPointsMinutes { get; set; } = 20;
+    public int NoPointsMinutes { get; set; } = 10;
 
     public string StatusText { get; private set; } = "初始化…";
     public string Nick { get; private set; } = "";
@@ -202,12 +202,17 @@ public sealed class AccountRunner : IEngine
     private double _ptsBase = -1;
     private DateTime _bootAt = DateTime.Now;
 
-    /// <summary>今日积分 = 当月积分 - 当天基准。积分读不到时退回按学时分钟估算，避免整天不停。</summary>
+    /// <summary>
+    /// 今日积分。优先用平台积分明细接口里"今天"的流水累加（准，换设备/重启都不会归零）；
+    /// 拿不到明细时退回"当月积分 - 当天基准"；再不行按学时分钟估算，避免整天不停。
+    /// </summary>
     public double TodayPoints
     {
         get
         {
-            if (_ptsMonth >= 0 && _ptsBase >= 0) return Math.Max(0, Math.Round(_ptsMonth - _ptsBase, 1));
+            var byBase = (_ptsMonth >= 0 && _ptsBase >= 0) ? Math.Max(0, Math.Round(_ptsMonth - _ptsBase, 1)) : -1;
+            if (_ptsTodayApi >= 0) return Math.Round(Math.Max(byBase, _ptsTodayApi), 1);
+            if (byBase >= 0) return byBase;
             if ((DateTime.Now - _bootAt).TotalMinutes < 10) return 0;
             return TodayMinutes;
         }
@@ -224,6 +229,9 @@ public sealed class AccountRunner : IEngine
     private DateTime _ptsKickAt = DateTime.MinValue;
     private DateTime _ptsPollAt = DateTime.MinValue;
     private string _ptsRaw = "";
+    // 平台积分明细：今日已得积分（没拿到是 -1）+ 已统计过的流水时间戳（防重复累加）
+    private double _ptsTodayApi = -1;
+    private readonly HashSet<string> _ptsDetailSeen = new();
 
     // 连续 1 小时学习没涨积分 → 当天停学（程序不退，只搜集课程并存档）
     private DateTime _ptsMovedAt = DateTime.MinValue;   // 当月积分最后一次真正上涨的时间
@@ -236,6 +244,7 @@ public sealed class AccountRunner : IEngine
     // 跨天（0 点）后不立刻开学，等到设定时间再自动开始；一天只自动开一次。
     private static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "neiqin-config.json");
     private static TimeSpan _startAt = new(0, 0, 0);
+    private static bool _randomMode;
     private static bool _cfgLoaded;
     private static readonly object _cfgLock = new();
 
@@ -251,9 +260,37 @@ public sealed class AccountRunner : IEngine
         get { var t = StartAt; return $"{t.Hours:00}:{t.Minutes:00}"; }
     }
 
+    /// <summary>true = 随机时间学习：每天 0 点后 0–30 分钟里随机一个时刻开始。</summary>
+    public static bool RandomMode
+    {
+        get { EnsureConfig(); lock (_cfgLock) return _randomMode; }
+    }
+
+    /// <summary>按钮上显示的文字：定时显示时间，随机显示「随机」。</summary>
+    public static string StartModeText => RandomMode ? "随机" : StartAtText;
+
+    /// <summary>今天实际开始学习的时间。随机模式下按日期凑出一个固定的偏移，重启也不会变。</summary>
+    public static TimeSpan TodayStart
+    {
+        get
+        {
+            var b = StartAt;
+            if (!RandomMode) return b;
+            var d = DateTime.Today;
+            var off = Math.Abs((d.Year * 372 + d.DayOfYear) * 37 % 31);   // 0–30 分钟，当天固定
+            return TimeSpan.FromMinutes((b.TotalMinutes + off) % 1440);
+        }
+    }
+
+    public static string TodayStartText
+    {
+        get { var t = TodayStart; return $"{t.Hours:00}:{t.Minutes:00}"; }
+    }
+
     private sealed class ConfigFile
     {
         public string StartAt { get; set; } = "00:00";
+        public bool RandomMode { get; set; }
     }
 
     private static void EnsureConfig()
@@ -269,6 +306,7 @@ public sealed class AccountRunner : IEngine
                 {
                     var c = JsonSerializer.Deserialize<ConfigFile>(File.ReadAllText(ConfigPath));
                     if (c is not null && TryParseHhmm(c.StartAt, out var t)) _startAt = t;
+                    if (c is not null) _randomMode = c.RandomMode;
                 }
             }
             catch { }
@@ -294,22 +332,23 @@ public sealed class AccountRunner : IEngine
         return true;
     }
 
-    /// <summary>设置开学时间并写盘。</summary>
-    public static bool TrySetStartAt(string text, out string error)
+    /// <summary>设置开学时间（和是否随机）并写盘。</summary>
+    public static bool TrySetStartAt(string text, bool random, out string error)
     {
         EnsureConfig();
         if (!TryParseHhmm(text, out var t))
         {
-            error = "时间格式不对，请填 24 小时制的 HH:mm，例如 12:00 或 08:30";
+            error = "时间格式不对，请填 24 小时制的 HH:mm，例如 00:00 或 08:30";
             return false;
         }
         lock (_cfgLock)
         {
             _startAt = t;
+            _randomMode = random;
             try
             {
                 File.WriteAllText(ConfigPath,
-                    JsonSerializer.Serialize(new ConfigFile { StartAt = $"{t.Hours:00}:{t.Minutes:00}" },
+                    JsonSerializer.Serialize(new ConfigFile { StartAt = $"{t.Hours:00}:{t.Minutes:00}", RandomMode = random },
                         new JsonSerializerOptions { WriteIndented = true }));
             }
             catch (Exception ex) { error = "写配置失败：" + ex.Message; return false; }
@@ -409,7 +448,7 @@ public sealed class AccountRunner : IEngine
         Web.Dock = DockStyle.Fill;
         // 启动时程序默认是「暂停接管」；如果此刻已经过了开学时间，今天就不再自动开，
         // 需要手动点「恢复接管」；如果还没到点，等到点会自动开始。
-        _autoStartDate = DateTime.Now.TimeOfDay >= StartAt ? DateTime.Now.ToString("yyyy-MM-dd") : "";
+        _autoStartDate = DateTime.Now.TimeOfDay >= TodayStart ? DateTime.Now.ToString("yyyy-MM-dd") : "";
     }
 
     private void Log(string msg) => _log($"[{Name}] {msg}");
@@ -465,6 +504,21 @@ public sealed class AccountRunner : IEngine
         core.WebResourceResponseReceived += async (_, e) =>
         {
             var uri = e.Request.Uri;
+            // 平台积分明细接口：直接按「今天」的流水累加，换设备 / 重启也不会把今日积分算成 0
+            if (uri.Contains("point/queryPointDetail.do"))
+            {
+                try
+                {
+                    using var ms3 = new MemoryStream();
+                    var c3 = await e.Response.GetContentAsync();
+                    if (c3 is not null)
+                    {
+                        await c3.CopyToAsync(ms3);
+                        if (ms3.Length > 2) OnPointDetailBody(Encoding.UTF8.GetString(ms3.ToArray()));
+                    }
+                }
+                catch (Exception ex) { Log("PTS-API-ERR " + ex.Message); }
+            }
             var isCol = uri.Contains("queryColumnDetailByPage.do");
             var isHome = uri.Contains("loadHome.do");
             if (!uri.Contains("courselist.do") && !uri.Contains("flexSearch.do") && !isCol && !isHome) return;
@@ -1039,11 +1093,11 @@ public sealed class AccountRunner : IEngine
     {
         var today = DateTime.Now.ToString("yyyy-MM-dd");
         if (_autoStartDate == today) return;
-        if (DateTime.Now.TimeOfDay < StartAt) return;
+        if (DateTime.Now.TimeOfDay < TodayStart) return;
         _autoStartDate = today;
         if (Auto)
         {
-            Log($"AUTO-SKIP 已到开学时间 {StartAtText}，但已经在学，不重复触发");
+            Log($"AUTO-SKIP 已到开学时间 {TodayStartText}，但已经在学，不重复触发");
             return;
         }
         if (_searchAllMode) EndSearchAll();
@@ -1058,10 +1112,10 @@ public sealed class AccountRunner : IEngine
         _searchStage = 0;
         _poolLoaded = false;
         Auto = true;
-        Log($"AUTO-ON 到达开学时间 {StartAtText}，自动开始学习");
+        Log($"AUTO-ON 到达开学时间 {TodayStartText}，自动开始学习");
         StatusChanged?.Invoke();
         AutoForcedOn?.Invoke();
-        SetStatus(Head() + $" · 已到开学时间 {StartAtText}，自动开始学习");
+        SetStatus(Head() + $" · 已到开学时间 {TodayStartText}，自动开始学习");
         Navigate(CourseCenterUrl());
         _navAt = DateTime.Now;
     }
@@ -1105,7 +1159,7 @@ public sealed class AccountRunner : IEngine
 
         // 连续 1 小时没涨积分：今天不学了，程序留着只搜集课程并存档
         // （NEIQIN_STOP_MIN 可临时改阈值，自检用）
-        var stopMin = double.TryParse(Environment.GetEnvironmentVariable("NEIQIN_STOP_MIN"), out var sm) && sm > 0 ? sm : 60;
+        var stopMin = double.TryParse(Environment.GetEnvironmentVariable("NEIQIN_STOP_MIN"), out var sm) && sm > 0 ? sm : 30;
         if (!_todayStopped && _ptsMovedAt != DateTime.MinValue && (DateTime.Now - _ptsMovedAt).TotalMinutes >= stopMin)
         {
             _todayStopped = true;
@@ -3037,7 +3091,7 @@ public sealed class AccountRunner : IEngine
     private async Task CheckCoursePointsAsync()
     {
         if (_active is null || _ptsMonth < 0) return;
-        if (_urlWatch) return;      // URL 课自己按观察期判断，别被“20 分钟不涨分”提前踢走
+        if (_urlWatch) return;      // URL 课自己按观察期判断，别被「10 分钟不涨分」提前踢走
         if (_coursePtsBase < 0)
         {
             _coursePtsBase = _ptsMonth;
@@ -3198,6 +3252,13 @@ public sealed class AccountRunner : IEngine
                   if (ok || Date.now() - start > 20000) {
                     clearInterval(iv);
                     window.__znPts = JSON.stringify({ m: m1 ? m1[1] : '', t: m2 ? m2[1] : '' });
+                    // 顺带把页面上所有提到「积分」的字样抓出来，用于核对平台有没有「今日积分」字段
+                    try {
+                      var hits = [], re = /.{0,14}积分.{0,26}/g, mm;
+                      var flat = String(t).replace(/\s+/g, ' ');
+                      while ((mm = re.exec(flat)) && hits.length < 14) hits.push(mm[0].trim());
+                      window.__znPtsRaw = JSON.stringify(hits);
+                    } catch (e) { }
                     try { f.remove(); } catch (e) { }
                     window.__znPtsBusy = 0;
                   }
@@ -3208,6 +3269,46 @@ public sealed class AccountRunner : IEngine
           } catch (e) { window.__znPtsBusy = 0; return 'err'; }
         })()
         """;
+
+    /// <summary>
+    /// 解析平台积分明细 /point/queryPointDetail.do 的返回。body.list 每条形如
+    /// {behavior:"课程学习", point:1.0, receiveTime:"2026.12.06 13:20:59"}。
+    /// 只累加「今天」的流水并按时分秒去重，得到今天真正到账的积分（换设备、重启都不会归零）。
+    /// </summary>
+    private void OnPointDetailBody(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("body", out var b) || b.ValueKind != JsonValueKind.Object) return;
+            if (!b.TryGetProperty("list", out var list) || list.ValueKind != JsonValueKind.Array) return;
+            var today = DateTime.Now.ToString("yyyy.MM.dd");
+            var before = _ptsTodayApi;
+            var n = 0;
+            foreach (var it in list.EnumerateArray())
+            {
+                if (it.ValueKind != JsonValueKind.Object) continue;
+                var rt = it.TryGetProperty("receiveTime", out var r) ? (r.GetString() ?? "") : "";
+                if (rt.Length < 10 || !rt.StartsWith(today)) continue;
+                if (!_ptsDetailSeen.Add(rt)) continue;
+                var p = it.TryGetProperty("point", out var pv) && pv.ValueKind == JsonValueKind.Number ? pv.GetDouble() : 0;
+                if (p <= 0) continue;
+                if (_ptsTodayApi < 0) _ptsTodayApi = 0;
+                _ptsTodayApi += p;
+                n++;
+            }
+            if (n == 0) return;
+            Log($"PTS-API 平台明细 {n} 条，今日累计 {_ptsTodayApi:0.#} 分（之前 {(before < 0 ? 0 : before):0.#}）");
+            if (_ptsTodayApi > Math.Max(0, before) + 0.01)
+            {
+                _ptsMovedAt = DateTime.Now;      // 有分进账：不涨分计时重开
+                if (_active is not null) _coursePtsAt = DateTime.Now;   // 正在学的这门确实在给分，别被换掉
+            }
+            StatusChanged?.Invoke();
+            if ((DateTime.Now - _ptsSaveAt).TotalSeconds >= 60) { _ptsSaveAt = DateTime.Now; SaveState(); }
+        }
+        catch (Exception ex) { Log("PTS-API-PARSE " + ex.Message); }
+    }
 
     private async Task TickPointsAsync()
     {
@@ -3238,6 +3339,8 @@ public sealed class AccountRunner : IEngine
                 }
                 _ptsBase = -1;
                 _coursePtsBase = -1;
+                _ptsTodayApi = -1;
+                _ptsDetailSeen.Clear();
                 _ptsMovedAt = DateTime.MinValue;
                 if (_todayStopped)
                 {
@@ -3265,10 +3368,10 @@ public sealed class AccountRunner : IEngine
 
                 // 开学时间可自己设置（默认 00:00）：0 点不立刻开学，等到设定时间再自动开始。
                 // 一天只自动开一次；已经手动「恢复接管」的话到点也不重复触发。
-                if (DateTime.Now.TimeOfDay >= StartAt)
+                if (DateTime.Now.TimeOfDay >= TodayStart)
                 {
                     _autoStartDate = DateTime.Now.ToString("yyyy-MM-dd");
-                    Log($"AUTO-ON 跨天时已过开学时间 {StartAtText}，立即开始学习");
+                    Log($"AUTO-ON 跨天时已过开学时间 {TodayStartText}，立即开始学习");
                     if (!Auto)
                     {
                         Auto = true;
@@ -3280,8 +3383,8 @@ public sealed class AccountRunner : IEngine
                 else
                 {
                     _autoStartDate = "";
-                    Log($"AUTO-WAIT 等 {StartAtText} 自动开始学习（现在是 {DateTime.Now:HH:mm}）");
-                    SetStatus(Head() + $" · 等待 {StartAtText} 自动开学");
+                    Log($"AUTO-WAIT 等 {TodayStartText} 自动开始学习（现在是 {DateTime.Now:HH:mm}）");
+                    SetStatus(Head() + $" · 等待 {TodayStartText} 自动开学");
                 }
                 Navigate(CourseCenterUrl());
                 _navAt = DateTime.Now;
