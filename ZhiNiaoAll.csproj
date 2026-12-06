@@ -14,9 +14,10 @@
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
     <AssemblyName>ZhiNiaoAll</AssemblyName>
     <RootNamespace>ZhiNiaoRunner</RootNamespace>
-    <Version>1.2.7</Version>
-    <FileVersion>1.2.7.0</FileVersion>
-    <AssemblyVersion>1.2.7.0</AssemblyVersion>
+    <ApplicationIcon>assets\app.ico</ApplicationIcon>
+    <Version>1.2.8</Version>
+    <FileVersion>1.2.8.0</FileVersion>
+    <AssemblyVersion>1.2.8.0</AssemblyVersion>
   </PropertyGroup>
 
   <ItemGroup>
