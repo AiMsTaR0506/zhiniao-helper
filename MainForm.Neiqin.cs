@@ -808,7 +808,12 @@ public sealed class MainForm : Form
 
         var dirs = picked.Select(p => p.Dir).ToList();
         var allGone = dirs.Count >= items.Count;   // 全选 = 和以前一键清空同一个效果
+        ClearLoginDirs(dirs, allGone);
+    }
 
+    /// <summary>真正执行清除：关掉占用的账号 → 从历史里摘掉 → 删 profile 目录。</summary>
+    private void ClearLoginDirs(List<string> dirs, bool allGone)
+    {
         // 先把正在用这些目录的账号关掉（RemoveAccount 只摘卡片，不动目录）
         foreach (var a in _accounts.ToList())
         {
@@ -899,6 +904,22 @@ public sealed class MainForm : Form
         RegisterHotKey(Handle, HOTKEY_F9, 0, 0x78);   // F9：暂停/继续自动学习（随时手动接管）
         Log($"===== 启动，账号数={_accounts.Count}，版本 v{Updater.CurrentText}");
         _ = UpdateFlowAsync(false);                   // 45 秒后静默查 GitHub 有没有新版
+
+        // 自检：ZHINIAO_SELFTEST_CLEAR=profile-2 时，启动 8 秒后直接走一遍“只清一个”的逻辑（发布版里的隐藏开关）
+        var selfClear = Environment.GetEnvironmentVariable("ZHINIAO_SELFTEST_CLEAR");
+        if (!string.IsNullOrWhiteSpace(selfClear))
+        {
+            var st = new System.Windows.Forms.Timer { Interval = 8000 };
+            st.Tick += (_, _) =>
+            {
+                st.Stop();
+                st.Dispose();
+                var dirs = selfClear.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+                Log("SELFTEST-CLEAR " + string.Join(",", dirs));
+                ClearLoginDirs(dirs, false);
+            };
+            st.Start();
+        }
     }
 
     /// <summary>查 GitHub Releases：有新版就后台下好，下次启动自动换；手动点按钮则立即应用重启。</summary>
