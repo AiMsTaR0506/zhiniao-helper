@@ -497,13 +497,11 @@ public sealed class MainForm : Form
         // 每天几点自动开始学习（默认 12:00，到点自动开学，暂停接管也挡不住）
         _startAtBtn = Btn($"开学 {AccountRunner.StartAtText}", () =>
         {
-            var s = Microsoft.VisualBasic.Interaction.InputBox(
-                "每天几点开始自动学习？\r\n\r\n24 小时制，可填 12:00、08:30 或 0800。\r\n不设置时默认 12:00 开启。",
-                "设置开学时间", AccountRunner.StartAtText);
-            if (string.IsNullOrWhiteSpace(s)) return;
+            var s = StartAtDialog.Prompt(this, AccountRunner.StartAtText);
+            if (s is null) return;
             if (!AccountRunner.TrySetStartAt(s, out var err))
             {
-                MessageBox.Show(err, "开学时间");
+                Log("START-AT-FAIL " + err);
                 return;
             }
             _startAtBtn.Text = $"开学 {AccountRunner.StartAtText}";
