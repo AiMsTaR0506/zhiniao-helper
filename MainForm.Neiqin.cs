@@ -494,7 +494,7 @@ public sealed class MainForm : Form
         _ncSkipBtn = Btn("跳过本课", () => Sel()?.ForceNext());
         _ncSkipBtn.Margin = new Padding(40, 0, 8, 0);   // 地址栏去掉后空出的位置：跳过本课往后挪一点
 
-        // 每天几点自动开始学习（默认 12:00，到点自动开学，暂停接管也挡不住）
+        // 每天几点自动开始学习（默认 00:00，到点自动开学，暂停接管也挡不住）
         _startAtBtn = Btn($"开学 {AccountRunner.StartAtText}", () =>
         {
             var s = StartAtDialog.Prompt(this, AccountRunner.StartAtText);
