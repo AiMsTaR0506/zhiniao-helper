@@ -1,8 +1,8 @@
-﻿; 知鸟学习助手 安装脚本（Inno Setup 6）
+; 知鸟学习助手 安装脚本（Inno Setup 6）
 ; 编译：ISCC.exe installer.iss
 
 #define MyAppName "知鸟学习助手"
-#define MyAppVersion "1.2.8"
+#define MyAppVersion "1.2.9"
 #define MyAppExeName "ZhiNiaoAll.exe"
 #define MyAppPublisher "AiMsTaR0506"
 #define MyAppUrl "https://github.com/AiMsTaR0506/zhiniao-helper"
