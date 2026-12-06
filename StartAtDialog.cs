@@ -5,6 +5,7 @@ namespace ZhiNiaoRunner.Neiqin;
 
 /// <summary>
 /// 「开学时间」设置窗。和主界面同一套苹果风：无边框、圆角、白底、同一组配色和按钮样式。
+/// 可选「定时学习」（每天固定时刻）或「随机时间」（每天 0 点后 0–30 分钟内随机）。
 /// </summary>
 internal sealed class StartAtDialog : Form
 {
@@ -16,6 +17,7 @@ internal sealed class StartAtDialog : Form
         public static readonly Color Text = Color.FromArgb(29, 29, 31);
         public static readonly Color Sub = Color.FromArgb(134, 134, 139);
         public static readonly Color Accent = Color.FromArgb(0, 113, 227);
+        public static readonly Color AccentSoft = Color.FromArgb(232, 242, 254);
         public static readonly Color Hover = Color.FromArgb(238, 239, 243);
         public static readonly Color Pressed = Color.FromArgb(226, 228, 234);
 
@@ -34,6 +36,9 @@ internal sealed class StartAtDialog : Form
             return p;
         }
     }
+
+    /// <summary>用户的选择：是否随机 + 时间。</summary>
+    public sealed record Pick(bool Random, string Time);
 
     // ---------- 圆角输入框（外壳自绘，里面放无边框 TextBox） ----------
     private sealed class Field : Panel
@@ -82,10 +87,11 @@ internal sealed class StartAtDialog : Form
         }
     }
 
-    // ---------- 圆角按钮（同主界面胶囊按钮） ----------
+    // ---------- 圆角按钮（同主界面胶囊按钮，带选中态） ----------
     private sealed class RoundButton : Control
     {
         public bool Primary;
+        public bool Selected;
         private bool _hover, _down;
 
         public RoundButton(string text, int width, bool primary = false)
@@ -112,12 +118,22 @@ internal sealed class StartAtDialog : Form
             g.SmoothingMode = SmoothingMode.AntiAlias;
             var r = new Rectangle(0, 0, Width - 1, Height - 1);
             using var path = U.Round(r, Primary ? 9 : 8);
+            Color color;
             if (Primary)
             {
                 using var fill = new SolidBrush(_down ? Color.FromArgb(0, 96, 194) : _hover ? Color.FromArgb(0, 122, 240) : U.Accent);
                 g.FillPath(fill, path);
                 using var pen = new Pen(Color.FromArgb(0, 96, 194), 1f);
                 g.DrawPath(pen, path);
+                color = Color.White;
+            }
+            else if (Selected)
+            {
+                using var fill = new SolidBrush(U.AccentSoft);
+                g.FillPath(fill, path);
+                using var pen = new Pen(U.Accent, 1.4f);
+                g.DrawPath(pen, path);
+                color = U.Accent;
             }
             else
             {
@@ -125,8 +141,8 @@ internal sealed class StartAtDialog : Form
                 g.FillPath(fill, path);
                 using var pen = new Pen(_hover ? Color.FromArgb(214, 216, 222) : U.Border, 1f);
                 g.DrawPath(pen, path);
+                color = U.Text;
             }
-            var color = Primary ? Color.White : U.Text;
             TextRenderer.DrawText(g, Text, Font,
                 new Rectangle(0, 0, Width, Height + (Primary ? 2 : 1)), color,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
@@ -134,19 +150,23 @@ internal sealed class StartAtDialog : Form
     }
 
     private readonly Field _hour, _minute;
-    public string Result { get; private set; } = "00:00";
+    private readonly RoundButton _fixedBtn, _randomBtn;
+    private readonly Label _tip;
+    private bool _random;
+    public Pick Result { get; private set; } = new(false, "00:00");
 
-    private StartAtDialog(string current)
+    private StartAtDialog(string current, bool random)
     {
         var hm = (current ?? "00:00").Split(':');
-        var h = hm.Length > 0 && int.TryParse(hm[0], out var hv) ? Math.Clamp(hv, 0, 23) : 12;
+        var h = hm.Length > 0 && int.TryParse(hm[0], out var hv) ? Math.Clamp(hv, 0, 23) : 0;
         var m = hm.Length > 1 && int.TryParse(hm[1], out var mv) ? Math.Clamp(mv, 0, 59) : 0;
+        _random = random;
 
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
         Text = "开学时间";
-        ClientSize = new Size(408, 232);
+        ClientSize = new Size(408, 300);
         BackColor = U.Card;
         DoubleBuffered = true;
         KeyPreview = true;
@@ -164,7 +184,7 @@ internal sealed class StartAtDialog : Form
 
         var sub = new Label
         {
-            Text = "每天到这个时间自动开始学习（默认 00:00，暂停接管也挡不住）",
+            Text = "到点自动开始学习，暂停接管也挡不住",
             Font = U.F(9f),
             ForeColor = U.Sub,
             BackColor = Color.Transparent,
@@ -172,7 +192,12 @@ internal sealed class StartAtDialog : Form
             Location = new Point(24, 52)
         };
 
-        _hour = new Field(h.ToString("00")) { Location = new Point(96, 90) };
+        _fixedBtn = new RoundButton("定时学习", 88) { Location = new Point(24, 92) };
+        _randomBtn = new RoundButton("随机时间", 88) { Location = new Point(120, 92) };
+        _fixedBtn.Click += (_, _) => SetMode(false);
+        _randomBtn.Click += (_, _) => SetMode(true);
+
+        _hour = new Field(h.ToString("00")) { Location = new Point(110, 152) };
         var colon = new Label
         {
             Text = ":",
@@ -180,14 +205,25 @@ internal sealed class StartAtDialog : Form
             ForeColor = U.Sub,
             BackColor = Color.Transparent,
             AutoSize = true,
-            Location = new Point(190, 102)
+            Location = new Point(204, 164)
         };
-        _minute = new Field(m.ToString("00")) { Location = new Point(210, 90) };
+        _minute = new Field(m.ToString("00")) { Location = new Point(224, 152) };
 
-        var cancel = new RoundButton("取消", 88) { Location = new Point(194, 178) };
+        _tip = new Label
+        {
+            Text = "",
+            Font = U.F(8.5f),
+            ForeColor = U.Sub,
+            BackColor = Color.Transparent,
+            AutoSize = false,
+            Size = new Size(360, 20),
+            Location = new Point(24, 212)
+        };
+
+        var cancel = new RoundButton("取消", 88) { Location = new Point(194, 250) };
         cancel.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
 
-        var ok = new RoundButton("保存", 96, primary: true) { Location = new Point(292, 177) };
+        var ok = new RoundButton("保存", 96, primary: true) { Location = new Point(292, 249) };
         ok.Click += (_, _) => Accept();
 
         var close = new Label
@@ -206,22 +242,35 @@ internal sealed class StartAtDialog : Form
         close.MouseLeave += (_, _) => close.ForeColor = U.Sub;
         close.Click += (_, _) => { DialogResult = DialogResult.Cancel; Close(); };
 
-        Controls.AddRange(new Control[] { title, sub, _hour, colon, _minute, cancel, ok, close });
+        Controls.AddRange(new Control[] { title, sub, _fixedBtn, _randomBtn, _hour, colon, _minute, _tip, cancel, ok, close });
 
-        AcceptButton = null;
+        SetMode(_random);
+
         KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Enter) { Accept(); e.Handled = true; }
             else if (e.KeyCode == Keys.Escape) { DialogResult = DialogResult.Cancel; Close(); }
         };
 
-        // 拖动整窗
         MouseDown += (_, e) => { if (e.Button == MouseButtons.Left) DragStart(); };
         title.MouseDown += (_, e) => { if (e.Button == MouseButtons.Left) DragStart(); };
         sub.MouseDown += (_, e) => { if (e.Button == MouseButtons.Left) DragStart(); };
 
         _hour.Edit.GotFocus += (_, _) => _hour.Edit.SelectAll();
         _minute.Edit.GotFocus += (_, _) => _minute.Edit.SelectAll();
+    }
+
+    private void SetMode(bool random)
+    {
+        _random = random;
+        _fixedBtn.Selected = !random;
+        _randomBtn.Selected = random;
+        _fixedBtn.Invalidate();
+        _randomBtn.Invalidate();
+        _tip.Text = random
+            ? "每天 0 点后随机 0–30 分钟开始（同一天固定）"
+            : "每天固定在这个时刻开始";
+        _tip.Invalidate();
     }
 
     private Point _dragFrom;
@@ -252,14 +301,14 @@ internal sealed class StartAtDialog : Form
 
     private void Accept()
     {
-        var h = int.TryParse(_hour.Edit.Text.Trim(), out var hv) ? Math.Clamp(hv, 0, 23) : 12;
+        var h = int.TryParse(_hour.Edit.Text.Trim(), out var hv) ? Math.Clamp(hv, 0, 23) : 0;
         var m = int.TryParse(_minute.Edit.Text.Trim(), out var mv) ? Math.Clamp(mv, 0, 59) : 0;
-        Result = $"{h:00}:{m:00}";
+        Result = new Pick(_random, $"{h:00}:{m:00}");
         DialogResult = DialogResult.OK;
         Close();
     }
 
-    // 无边框 + 系统投影 + 圆角
+    // 无边框 + 系统投影
     protected override CreateParams CreateParams
     {
         get
@@ -286,10 +335,10 @@ internal sealed class StartAtDialog : Form
         g.DrawPath(pen, path);
     }
 
-    /// <summary>弹出设置窗，返回 HH:mm；取消返回 null。</summary>
-    public static string? Prompt(IWin32Window? owner, string current)
+    /// <summary>弹出设置窗；取消返回 null。</summary>
+    public static Pick? Prompt(IWin32Window? owner, string current, bool random)
     {
-        using var dlg = new StartAtDialog(current);
+        using var dlg = new StartAtDialog(current, random);
         if (owner is null) dlg.StartPosition = FormStartPosition.CenterScreen;
         var r = owner is null ? dlg.ShowDialog() : dlg.ShowDialog(owner);
         return r == DialogResult.OK ? dlg.Result : null;
