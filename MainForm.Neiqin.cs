@@ -596,7 +596,7 @@ public sealed class MainForm : Form
         right.Controls.Add(_exitFs);
 
         var clear = new ChipButton("清除登录信息", 116) { Margin = new Padding(0, 0, 8, 0) };
-        clear.Click += (_, _) => ClearAllLogins();
+        clear.Click += (_, _) => ClearLogins();
         right.Controls.Add(clear);
 
         _todayLabel = new Label
@@ -776,50 +776,85 @@ public sealed class MainForm : Form
         return 1;
     }
 
-    // ---------- 一键清除登录信息 ----------
-    private void ClearAllLogins()
+    // ---------- 清除登录信息（可以只清其中一个账号） ----------
+    private void ClearLogins()
     {
-        var ok = MessageBox.Show(this,
-            "将关闭所有账号，并删除本机保存的全部登录状态（profile、profile-2…）和历史账号列表。\n" +
-            "平台上已有的学习进度不受影响，但本机需要重新登录。\n\n确定要继续吗？",
-            "清除登录信息", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning);
-        if (ok != DialogResult.OK) return;
+        // 打开中的账号 + 历史里没打开的，按 profile 目录去重后列出来挑
+        var items = new List<ClearLoginDialog.Item>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var dirs = new List<string>();
-        foreach (var a in _accounts.ToList()) dirs.Add(a.Runner.CacheDir);
-        foreach (var h in _history) dirs.Add(Path.Combine(AppContext.BaseDirectory, h.Dir));
+        // 历史里存的是真实昵称（袁航 / 贾会娜），打开中的账号只有槽位名（内勤1），优先用昵称
+        string NameOf(string dir, string fallback)
+        {
+            var hit = _history.FirstOrDefault(h => string.Equals(h.Dir, dir, StringComparison.OrdinalIgnoreCase));
+            return string.IsNullOrWhiteSpace(hit?.Name) ? fallback : hit!.Name;
+        }
 
+        foreach (var a in _accounts)
+        {
+            var dir = Path.GetFileName(a.Runner.CacheDir);
+            if (string.IsNullOrEmpty(dir) || !seen.Add(dir)) continue;
+            items.Add(new ClearLoginDialog.Item(NameOf(dir, string.IsNullOrWhiteSpace(a.Runner.Name) ? dir : a.Runner.Name), dir, true));
+        }
+        foreach (var h in _history.OrderByDescending(x => x.LastSeen))
+        {
+            if (string.IsNullOrEmpty(h.Dir) || !seen.Add(h.Dir)) continue;
+            items.Add(new ClearLoginDialog.Item(string.IsNullOrWhiteSpace(h.Name) ? h.Dir : h.Name, h.Dir, false));
+        }
+        if (items.Count == 0) return;
+
+        var picked = ClearLoginDialog.Prompt(this, items);
+        if (picked is null) return;
+
+        var dirs = picked.Select(p => p.Dir).ToList();
+        var allGone = dirs.Count >= items.Count;   // 全选 = 和以前一键清空同一个效果
+
+        // 先把正在用这些目录的账号关掉（RemoveAccount 只摘卡片，不动目录）
         foreach (var a in _accounts.ToList())
         {
-            try { _content.Controls.Remove(a.Card); } catch { }
-            try { a.Web.Dispose(); } catch { }
-            try { a.Card.Dispose(); } catch { }
+            var d = Path.GetFileName(a.Runner.CacheDir);
+            if (dirs.Any(x => string.Equals(x, d, StringComparison.OrdinalIgnoreCase))) RemoveAccount(a);
         }
-        _accounts.Clear();
-        _selected = null;
 
-        _history.Clear();
+        _history.RemoveAll(h => dirs.Any(x => string.Equals(x, h.Dir, StringComparison.OrdinalIgnoreCase)));
         SaveHistory();
-        try { if (File.Exists(StudyUrlFile)) File.Delete(StudyUrlFile); } catch { }
 
         var failed = 0;
-        foreach (var d in dirs.Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var d in dirs)
         {
+            var full = Path.Combine(AppContext.BaseDirectory, d);
             var gone = false;
-            for (var i = 0; i < 8; i++)
+            // 浏览器进程退干净要一点时间，profile 被占着删不掉，多试几轮
+            for (var i = 0; i < 20; i++)
             {
-                try { if (Directory.Exists(d)) Directory.Delete(d, true); } catch { }
-                if (!Directory.Exists(d)) { gone = true; break; }
-                System.Threading.Thread.Sleep(150);
+                try { if (Directory.Exists(full)) Directory.Delete(full, true); } catch { }
+                if (!Directory.Exists(full)) { gone = true; break; }
+                System.Threading.Thread.Sleep(300);
             }
             if (!gone) failed++;
         }
+        if (allGone) try { if (File.Exists(StudyUrlFile)) File.Delete(StudyUrlFile); } catch { }
 
-        Log($"CLEAR-LOGIN dirs={dirs.Count} failed={failed}");
+        Log($"CLEAR-LOGIN dirs={string.Join(",", dirs)} failed={failed}");
         RefreshHistory();
-        AddAccount();
         LayoutAccounts();
-        RefreshHistory();
+        UpdateEmptyHint();
+
+        if (failed > 0)
+        {
+            MessageBox.Show(this,
+                $"{failed} 个账号的缓存没删干净（浏览器进程可能还占着文件）。\n" +
+                "账号已经从列表移除，等会儿到程序目录里把对应的 profile 文件夹手动删掉就行。",
+                "清除登录信息", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        if (_accounts.Count == 0)
+        {
+            _selected = null;
+            Text = "知鸟学习助手";
+            AddAccount();
+        }
+        else if (_selected is null) SelectAccount(_accounts[0]);
     }
 
     private IEngine? Sel() => _selected?.Runner;
