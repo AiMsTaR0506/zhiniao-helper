@@ -160,7 +160,7 @@ public sealed class MainForm : Form
     private ChipButton _pauseBtn = null!;
     private Label _todayLabel = null!;
     private ChipButton _muteBtn = null!;
-    private ChipButton _ncCourseBtn = null!, _ncPoolBtn = null!, _ncSkipBtn = null!, _jbMapBtn = null!;
+    private ChipButton _ncCourseBtn = null!, _ncPoolBtn = null!, _jbMapBtn = null!;
     private ChipButton _startAtBtn = null!;
     private Label _emptyHint = null!;
     private ChipButton _zoomBtn = null!;
@@ -491,22 +491,22 @@ public sealed class MainForm : Form
         });
         _updBtn = Btn($"检查更新 v{Updater.CurrentText}", () => _ = UpdateFlowAsync(true));
         _jbMapBtn = Btn("学习地图", () => Sel()?.Navigate(ZhiNiaoRunner.Junior.AccountRunner.PortalRoot + ZhiNiaoRunner.Junior.AccountRunner.MapRoute));
-        _ncSkipBtn = Btn("跳过本课", () => Sel()?.ForceNext());
-        _ncSkipBtn.Margin = new Padding(40, 0, 8, 0);   // 地址栏去掉后空出的位置：跳过本课往后挪一点
 
         // 每天几点自动开始学习（默认 00:00，到点自动开学，暂停接管也挡不住）
-        _startAtBtn = Btn($"开学 {AccountRunner.StartAtText}", () =>
+        _startAtBtn = Btn($"开学 {AccountRunner.StartModeText}", () =>
         {
-            var s = StartAtDialog.Prompt(this, AccountRunner.StartAtText);
-            if (s is null) return;
-            if (!AccountRunner.TrySetStartAt(s, out var err))
+            var pick = StartAtDialog.Prompt(this, AccountRunner.StartAtText, AccountRunner.RandomMode);
+            if (pick is null) return;
+            if (!AccountRunner.TrySetStartAt(pick.Time, pick.Random, out var err))
             {
                 Log("START-AT-FAIL " + err);
                 return;
             }
-            _startAtBtn.Text = $"开学 {AccountRunner.StartAtText}";
+            _startAtBtn.Text = $"开学 {AccountRunner.StartModeText}";
             _startAtBtn.Invalidate();
-            Log($"START-AT 开学时间设为 {AccountRunner.StartAtText}，每天到点自动开始学习");
+            Log(pick.Random
+                ? $"START-AT 开学改为随机时间（{AccountRunner.StartAtText} 起 0–30 分钟内）"
+                : $"START-AT 开学时间设为 {AccountRunner.StartAtText}，每天固定开始");
         });
 
         // 更新提示（默认隐藏，发现新版 / 下载完成时冒出来）
@@ -1238,7 +1238,6 @@ public sealed class MainForm : Form
         var junior = sel?.Runner.IsJunior == true;
         _ncCourseBtn.Visible = sel is not null && !junior;
         _ncPoolBtn.Visible = sel is not null && !junior;
-        _ncSkipBtn.Visible = sel is not null && !junior;
         _startAtBtn.Visible = sel is not null && !junior;
         _jbMapBtn.Visible = sel is not null && junior;
     }
