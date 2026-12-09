@@ -83,26 +83,56 @@ internal static class Updater
         }
     }
 
+    /// <summary>国内可用的下载加速镜像（GitHub 资产会 302 到 Azure，直连基本断流）。
+    /// 按顺序回退，慢总比下不动强。</summary>
+    private static readonly string[] Mirrors =
+    {
+        "https://ghproxy.net/",
+        "https://gh-proxy.com/"
+    };
+
     /// <summary>下载到 ZhiNiaoAll.new.exe（先写 .part，成功再改名，避免半个 exe）。
-    /// 优先用系统自带 curl.exe：GitHub 资产会 302 到 Azure，.NET HttpClient 在国内线路常常收不到数据。</summary>
+    /// 通道顺序：GitHub 直连 → 镜像 1 → 镜像 2 → HttpClient 直连。
+    /// 每个通道带最低速度限制，太慢会自动中断换下一个，不会干等半小时。</summary>
     public static async Task<bool> DownloadAsync(string url, long expected, Action<string>? log = null)
     {
         var part = PendingPath + ".part";
         try { if (File.Exists(part)) File.Delete(part); } catch { }
         try { if (File.Exists(PendingPath)) File.Delete(PendingPath); } catch { }
 
-        var ok = await TryCurlAsync(url, part, expected, log) || await TryHttpAsync(url, part, expected, log);
-        if (!ok)
+        var tries = new List<(string Label, string Url, int MinKb)>();
+        tries.Add(("GitHub直连", url, 60));
+        foreach (var m in Mirrors)
         {
-            try { File.Delete(part); } catch { }
-            return false;
+            var host = m.Replace("https://", "").TrimEnd('/');
+            tries.Add((host, m + url, 16));
         }
-        try
+
+        foreach (var t in tries)
         {
-            File.Move(part, PendingPath, true);
-            return true;
+            log?.Invoke("UPD-DL 尝试 " + t.Label);
+            try { if (File.Exists(part)) File.Delete(part); } catch { }
+            if (await TryCurlAsync(t.Url, part, expected, t.MinKb, log))
+            {
+                try
+                {
+                    File.Move(part, PendingPath, true);
+                    log?.Invoke("UPD-DL 完成，来源 " + t.Label);
+                    return true;
+                }
+                catch { }
+            }
         }
-        catch { return false; }
+
+        if (await TryHttpAsync(url, part, expected, log))
+        {
+            try { File.Move(part, PendingPath, true); log?.Invoke("UPD-DL 完成，来源 HttpClient"); return true; }
+            catch { }
+        }
+
+        log?.Invoke("UPD-DL 所有通道均失败");
+        try { if (File.Exists(part)) File.Delete(part); } catch { }
+        return false;
     }
 
     private static bool SizeOk(string part, long expected)
@@ -111,12 +141,13 @@ internal static class Updater
         return expected > 0 ? len == expected : len > 20L * 1024 * 1024;
     }
 
-    private static async Task<bool> TryCurlAsync(string url, string part, long expected, Action<string>? log)
+    private static async Task<bool> TryCurlAsync(string url, string part, long expected, int minKb, Action<string>? log)
     {
         try
         {
+            var limit = $"--speed-limit {minKb * 1024} --speed-time 20 ";
             var psi = new ProcessStartInfo("curl.exe",
-                $"-L --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 1800 -sS -o \"{part}\" \"{url}\"")
+                "-L --retry 1 --retry-delay 2 --connect-timeout 15 --max-time 3600 " + limit + $"-sS -o \"{part}\" \"{url}\"")
             { UseShellExecute = false, CreateNoWindow = true };
             var p = Process.Start(psi);
             if (p is null) return false;
