@@ -180,6 +180,14 @@ public sealed class AccountRunner : IEngine
         var vh = root.TryGetProperty("vh", out var h) ? h.GetInt32() : 800;
         var title = root.TryGetProperty("title", out var ti) ? ti.GetString() ?? "" : "";
 
+        // 登录掉了就停下等人手动登录，别在登录页之间来回跳
+        if (root.TryGetProperty("login", out var lg) && lg.GetBoolean())
+        {
+            SetStatus("未登录 · 请在本窗口手动登录一次");
+            if (Throttle("need-login", 300)) Log("LOGIN-EXPIRED 登录已失效，等待手动登录");
+            return;
+        }
+
         if (route.Contains("studyDetail"))
         {
             if (url.Contains("studyDetail") && !url.Contains("/login")) _studyUrl = url;
@@ -211,6 +219,10 @@ public sealed class AccountRunner : IEngine
         // 首页等其它页面：自动回到上次的学习页，没有就自己开学习地图
         if (Auto && Throttle("go-study", 25))
         {
+            // 用当前地址去掉 # 之后的部分当前缀，避免丢掉 enterpriseId 被平台踢回首页
+            var baseUrl = url.Contains('#') ? url[..url.IndexOf('#')] : url;
+            if (string.IsNullOrEmpty(baseUrl)) baseUrl = PortalRoot.TrimEnd('/');
+
             if (!string.IsNullOrEmpty(_studyUrl) && _studyNavTries < 3)
             {
                 _studyNavTries++;
@@ -220,8 +232,8 @@ public sealed class AccountRunner : IEngine
             else
             {
                 if (!string.IsNullOrEmpty(_studyUrl)) { _studyUrl = ""; _studyNavTries = 0; }
-                Log("NAV 打开学习地图");
-                Navigate(PortalRoot + MapRoute);
+                Log("NAV 打开学习地图 " + baseUrl + MapRoute);
+                Navigate(baseUrl + MapRoute);
             }
         }
         SetStatus("未在学习页 · " + route);
@@ -687,6 +699,8 @@ public sealed class AccountRunner : IEngine
           const CHECK = 'M9 16.2';
           const LOCK = 'M18 8h-1V6c0-2.76';
           const out = { route: location.hash || '', url: location.href, title: document.title, vh: innerHeight };
+          out.login = !!document.querySelector('input[type=password]')
+            || Array.from(document.querySelectorAll('*')).some(e => e.children.length === 0 && /手机号登录|验证码登录|企业代码登录/.test((e.innerText || '').trim()));
 
           const cn2num = s => {
             const d = { '一':1,'二':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9,'十':10 };
