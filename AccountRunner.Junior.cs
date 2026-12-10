@@ -44,6 +44,7 @@ public sealed class AccountRunner : IEngine
     private DateTime _lastClickAt = DateTime.MinValue;
     private int _videoRetry;
     private int _stageLockTries;
+    private string _stageLockName = "";
     private readonly Dictionary<string, DateTime> _touched = new(StringComparer.Ordinal);
     private readonly HashSet<string> _doneCourses = new(StringComparer.Ordinal);
 
@@ -246,8 +247,8 @@ public sealed class AccountRunner : IEngine
         var mapIdx = root.TryGetProperty("mapIdx", out var mi) && mi.ValueKind == JsonValueKind.Number ? mi.GetInt32() : -1;
         var mapTitle = root.TryGetProperty("mapTitle", out var mt) ? mt.GetString() ?? "" : "";
 
-        Stage? currentStage = stages.FirstOrDefault(s => s.Current);
-        if (currentStage is null && mapIdx >= 0 && mapIdx < stages.Count) currentStage = stages[mapIdx];
+        // 以右侧标题“第X关：”为准：课程列表属于右侧这一关，左栏高亮不可靠
+        Stage? currentStage = (mapIdx >= 0 && mapIdx < stages.Count) ? stages[mapIdx] : stages.FirstOrDefault(s => s.Current);
         if (currentStage is null && Throttle("map-unknown", 120))
             Log($"STAGE-UNKNOWN 识别不到当前关，右侧标题={mapTitle}");
 
@@ -315,24 +316,28 @@ public sealed class AccountRunner : IEngine
         var nst = stages[nextIdx];
         if (nst.Locked)
         {
+            if (_stageLockName != nst.Name) { _stageLockName = nst.Name; _stageLockTries = 0; }
+            if (!Throttle("stage-lock-" + nst.Name, 45)) return;
+
             _stageLockTries++;
-            if (_stageLockTries <= 10)
+            if (_stageLockTries <= 12)
             {
-                if (Throttle("stage-lock-" + nst.Name, 45))
-                {
-                    Log($"STAGE-LOCKED {nst.Name} 第 {_stageLockTries} 次，刷新页面看是否解锁");
-                    SetStatus(StatusText + $" · {nst.Name} 未解锁，刷新重试");
-                    if (!string.IsNullOrEmpty(_studyUrl)) Navigate(_studyUrl);
-                    else Web.CoreWebView2?.Reload();
-                }
-                return;
+                Log($"STAGE-LOCKED {nst.Name} 未解锁，第 {_stageLockTries} 次刷新重试");
+                SetStatus(StatusText + $" · {nst.Name} 未解锁，刷新重试 {_stageLockTries}/12");
+                if (!string.IsNullOrEmpty(_studyUrl)) Navigate(_studyUrl);
+                else Web.CoreWebView2?.Reload();
             }
-            SetStatus($"{nst.Name} 一直未解锁");
-            if (Throttle("stage-lock-give", 300)) Log($"STAGE-LOCK-GIVE {nst.Name} 刷新 {_stageLockTries} 次仍未解锁");
+            else
+            {
+                SetStatus($"{nst.Name} 一直未解锁");
+                if (Throttle("stage-lock-give", 600))
+                    Log($"STAGE-LOCK-GIVE {nst.Name} 刷新 12 次仍未解锁，先停在这里（可能需要先考完本关或等平台同步）");
+            }
             return;
         }
 
         _stageLockTries = 0;
+        _stageLockName = "";
         if (Throttle("stage|" + nst.Name, 10))
         {
             Log($"STAGE-DONE {currentStage?.Name} 达标 -> 尝试 {nst.Name} @{nst.X},{nst.Y}");
@@ -546,11 +551,18 @@ public sealed class AccountRunner : IEngine
         return $"{(int)ts.TotalHours:00}:{ts.Minutes:00}:{ts.Seconds:00}";
     }
 
+    private readonly Dictionary<string, DateTime> _thr = new();
+
     private bool Throttle(string key, int seconds)
     {
-        if (key == _lastClickKey && (DateTime.Now - _lastClickAt).TotalSeconds < seconds) return false;
-        _lastClickKey = key;
-        _lastClickAt = DateTime.Now;
+        // 按 key 分别计时：只用“最后一次动作”计时会被不同 key 互相顶掉，导致无限连点
+        if (_thr.TryGetValue(key, out var at) && (DateTime.Now - at).TotalSeconds < seconds) return false;
+        _thr[key] = DateTime.Now;
+        if (_thr.Count > 120)
+        {
+            foreach (var k in _thr.Where(kv => (DateTime.Now - kv.Value).TotalSeconds > 900).Select(kv => kv.Key).ToList())
+                _thr.Remove(k);
+        }
         return true;
     }
 
@@ -627,14 +639,18 @@ public sealed class AccountRunner : IEngine
           };
           const stageEls = Array.from(document.querySelectorAll('span')).filter(el => /^第\s*[\d一二三四五六七八九十]+\s*关$/.test(t(el)) && el.children.length === 0);
           if (stageEls.length) {
+            const cards = stageEls.map(el => (el.parentElement && el.parentElement.parentElement) ? el.parentElement.parentElement : el.parentElement);
+            const counts = cards.map(c => String(c.className || '').split(/\s+/).filter(Boolean).length);
+            const minC = Math.min.apply(null, counts), maxC = Math.max.apply(null, counts);
+            const selIdx = (maxC > minC && counts.filter(n => n === maxC).length === 1) ? counts.indexOf(maxC) : -1;
             let currentFound = false;
-            out.stages = stageEls.map(el => {
-              const card = (el.parentElement && el.parentElement.parentElement) ? el.parentElement.parentElement : el.parentElement;
+            out.stages = stageEls.map((el, i) => {
+              const card = cards[i];
               const done = hasPath(card, CHECK);
               const locked = hasPath(card, LOCK);
               const cls = String(card.className || '') + ' | ' + String(el.parentElement ? el.parentElement.className : '');
-              const sel = /active|current|selected/i.test(cls) || card.getAttribute('aria-selected') === 'true';
-              const current = sel || (!done && !locked && !currentFound);
+              const sel = i === selIdx || /active|current|selected/i.test(cls);
+              const current = selIdx >= 0 ? (i === selIdx) : (sel || (!done && !locked && !currentFound));
               if (current) currentFound = true;
               const r = card.getBoundingClientRect();
               return { name: t(el), done, locked, current, cls, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
