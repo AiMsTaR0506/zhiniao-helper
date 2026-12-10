@@ -43,6 +43,7 @@ public sealed class AccountRunner : IEngine
     private string _lastClickKey = "";
     private DateTime _lastClickAt = DateTime.MinValue;
     private int _videoRetry;
+    private int _stageLockTries;
     private readonly Dictionary<string, DateTime> _touched = new(StringComparer.Ordinal);
     private readonly HashSet<string> _doneCourses = new(StringComparer.Ordinal);
 
@@ -158,7 +159,7 @@ public sealed class AccountRunner : IEngine
     }
 
     private sealed record Course(string Name, bool Done, int X, int Y);
-    private sealed record Stage(string Name, bool Done, bool Current, bool Locked, int X, int Y);
+    private sealed record Stage(string Name, bool Done, bool Current, bool Locked, int X, int Y, string Cls);
     private sealed record Section(string Name, bool Done, bool Sel, int X, int Y);
 
     private async Task EngineStep()
@@ -214,7 +215,8 @@ public sealed class AccountRunner : IEngine
                     s.GetProperty("current").GetBoolean(),
                     s.GetProperty("locked").GetBoolean(),
                     s.GetProperty("x").GetInt32(),
-                    s.GetProperty("y").GetInt32()));
+                    s.GetProperty("y").GetInt32(),
+                    s.TryGetProperty("cls", out var clsEl) ? clsEl.GetString() ?? "" : ""));
             }
         }
 
@@ -241,7 +243,13 @@ public sealed class AccountRunner : IEngine
         }
 
         var doneCount = courses.Count(c => c.Done);
-        var currentStage = stages.FirstOrDefault(s => s.Current);
+        var mapIdx = root.TryGetProperty("mapIdx", out var mi) && mi.ValueKind == JsonValueKind.Number ? mi.GetInt32() : -1;
+        var mapTitle = root.TryGetProperty("mapTitle", out var mt) ? mt.GetString() ?? "" : "";
+
+        Stage? currentStage = stages.FirstOrDefault(s => s.Current);
+        if (currentStage is null && mapIdx >= 0 && mapIdx < stages.Count) currentStage = stages[mapIdx];
+        if (currentStage is null && Throttle("map-unknown", 120))
+            Log($"STAGE-UNKNOWN 识别不到当前关，右侧标题={mapTitle}");
 
         SetStatus($"{currentStage?.Name ?? "未知关卡"} · 已完成 {doneCount}/{required}");
 
@@ -253,50 +261,83 @@ public sealed class AccountRunner : IEngine
             var candidates = courses.Where(c => !c.Done && !_doneCourses.Contains(c.Name)).ToList();
             if (candidates.Count == 0) candidates = courses.Where(c => !c.Done).ToList();
 
-            var next = candidates
-                .OrderBy(c => _touched.TryGetValue(c.Name, out var dt) ? dt : DateTime.MinValue)
-                .FirstOrDefault();
-
-            if (next is null) { SetStatus(StatusText + " · 列表无未完成课程"); return; }
-
-            if (_touched.TryGetValue(next.Name, out var touchedAt) && (DateTime.Now - touchedAt).TotalSeconds < 30)
+            if (candidates.Count > 0)
             {
-                SetStatus(StatusText + " · 等待页面刷新");
-                return;
+                var next = candidates
+                    .OrderBy(c => _touched.TryGetValue(c.Name, out var dt) ? dt : DateTime.MinValue)
+                    .FirstOrDefault();
+
+                if (next is not null)
+                {
+                    if (_touched.TryGetValue(next.Name, out var touchedAt) && (DateTime.Now - touchedAt).TotalSeconds < 12)
+                    {
+                        SetStatus(StatusText + " · 等待页面刷新");
+                        return;
+                    }
+
+                    if (next.Y < 80 || next.Y > vh - 10)
+                    {
+                        await RunJs("(function(){const l=document.querySelectorAll('li[coursewaretype]');for(const x of l){if(!Array.from(x.querySelectorAll('svg path')).some(p=>(p.getAttribute('d')||'').startsWith('M9 16.2'))){x.scrollIntoView({block:'center'});return 'scrolled';}}return 'none';})()");
+                        return;
+                    }
+
+                    if (Throttle("open|" + next.Name, 8))
+                    {
+                        _touched[next.Name] = DateTime.Now;
+                        Log($"OPEN-COURSE {next.Name} @{next.X},{next.Y}");
+                        await ClickAt(next.X, next.Y);
+                        SetStatus(StatusText + " · 正在打开《" + next.Name + "》");
+                    }
+                    return;
+                }
             }
 
-            if (next.Y < 80 || next.Y > vh - 10)
-            {
-                await RunJs("(function(){const l=document.querySelectorAll('li[coursewaretype]');for(const x of l){if(!Array.from(x.querySelectorAll('svg path')).some(p=>(p.getAttribute('d')||'').startsWith('M9 16.2'))){x.scrollIntoView({block:'center'});return 'scrolled';}}return 'none';})()");
-                return;
-            }
+            // 本关已没有可学的课，但 required 计数还没到（平台把考试/评价也计入任务数），按达标往下走
+            if (Throttle("nocand|" + (currentStage?.Name ?? "?"), 60))
+                Log($"STAGE-NO-CAND {currentStage?.Name} done={doneCount}/{required}，本关无未学课程，按达标处理");
+        }
 
-            if (Throttle("open|" + next.Name, 8))
-            {
-                _touched[next.Name] = DateTime.Now;
-                Log($"OPEN-COURSE {next.Name} @{next.X},{next.Y}");
-                await ClickAt(next.X, next.Y);
-                SetStatus(StatusText + " · 正在打开《" + next.Name + "》");
-            }
+        // 下一关 = 当前关之后第一个未完成的关（已完成但还显示在列表里的关跳过）
+        var idx = currentStage is null ? -1 : stages.IndexOf(currentStage);
+        var nextIdx = -1;
+        for (int i = idx >= 0 ? idx + 1 : 0; i < stages.Count; i++)
+        {
+            if (!stages[i].Done) { nextIdx = i; break; }
+        }
+
+        if (nextIdx < 0)
+        {
+            SetStatus("所有关卡已完成");
+            if (Throttle("stage-all", 240)) Log("STAGE-ALL 所有关卡都已完成");
             return;
         }
 
-        var idx = currentStage is null ? -1 : stages.IndexOf(currentStage);
-        if (idx >= 0 && idx + 1 < stages.Count)
+        var nst = stages[nextIdx];
+        if (nst.Locked)
         {
-            var nst = stages[idx + 1];
-            if (nst.Locked) { SetStatus(StatusText + " · 下一关未解锁"); Log("STAGE-LOCKED " + nst.Name); return; }
-            if (Throttle("stage|" + nst.Name, 10))
+            _stageLockTries++;
+            if (_stageLockTries <= 10)
             {
-                Log($"STAGE-DONE {currentStage?.Name} 达标 -> 尝试 {nst.Name} @{nst.X},{nst.Y}");
-                await ClickAt(nst.X, nst.Y);
-                SetStatus(StatusText + " · 正在进入" + nst.Name);
+                if (Throttle("stage-lock-" + nst.Name, 45))
+                {
+                    Log($"STAGE-LOCKED {nst.Name} 第 {_stageLockTries} 次，刷新页面看是否解锁");
+                    SetStatus(StatusText + $" · {nst.Name} 未解锁，刷新重试");
+                    if (!string.IsNullOrEmpty(_studyUrl)) Navigate(_studyUrl);
+                    else Web.CoreWebView2?.Reload();
+                }
+                return;
             }
+            SetStatus($"{nst.Name} 一直未解锁");
+            if (Throttle("stage-lock-give", 300)) Log($"STAGE-LOCK-GIVE {nst.Name} 刷新 {_stageLockTries} 次仍未解锁");
+            return;
         }
-        else
+
+        _stageLockTries = 0;
+        if (Throttle("stage|" + nst.Name, 10))
         {
-            SetStatus(StatusText + " · 已是最后一关");
-            if (Throttle("stage-last", 60)) Log("STAGE-LAST 已是最后一关");
+            Log($"STAGE-DONE {currentStage?.Name} 达标 -> 尝试 {nst.Name} @{nst.X},{nst.Y}");
+            await ClickAt(nst.X, nst.Y);
+            SetStatus(StatusText + " · 正在进入" + nst.Name);
         }
     }
 
@@ -576,18 +617,35 @@ public sealed class AccountRunner : IEngine
           const LOCK = 'M18 8h-1V6c0-2.76';
           const out = { route: location.hash || '', url: location.href, title: document.title, vh: innerHeight };
 
-          const stageEls = Array.from(document.querySelectorAll('span')).filter(el => /^第\s*\d+\s*关$/.test(t(el)) && el.children.length === 0);
+          const cn2num = s => {
+            const d = { '一':1,'二':2,'三':3,'四':4,'五':5,'六':6,'七':7,'八':8,'九':9,'十':10 };
+            if (/^\d+$/.test(s)) return parseInt(s, 10);
+            if (s.length === 1) return d[s] || 0;
+            if (s[0] === '十') return 10 + (d[s[1]] || 0);
+            if (s[1] === '十') return (d[s[0]] || 0) * 10 + (d[s[2]] || 0);
+            return 0;
+          };
+          const stageEls = Array.from(document.querySelectorAll('span')).filter(el => /^第\s*[\d一二三四五六七八九十]+\s*关$/.test(t(el)) && el.children.length === 0);
           if (stageEls.length) {
             let currentFound = false;
             out.stages = stageEls.map(el => {
               const card = (el.parentElement && el.parentElement.parentElement) ? el.parentElement.parentElement : el.parentElement;
               const done = hasPath(card, CHECK);
               const locked = hasPath(card, LOCK);
-              const current = !done && !locked && !currentFound;
+              const cls = String(card.className || '') + ' | ' + String(el.parentElement ? el.parentElement.className : '');
+              const sel = /active|current|selected/i.test(cls) || card.getAttribute('aria-selected') === 'true';
+              const current = sel || (!done && !locked && !currentFound);
               if (current) currentFound = true;
               const r = card.getBoundingClientRect();
-              return { name: t(el), done, locked, current, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+              return { name: t(el), done, locked, current, cls, x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
             });
+          }
+          const headEl = Array.from(document.querySelectorAll('*')).find(e => e.children.length === 0 && /^第\s*[\d一二三四五六七八九十]+\s*关\s*[：:]/.test(t(e)));
+          if (headEl) {
+            const ht = t(headEl);
+            const hm = ht.match(/^第\s*([\d一二三四五六七八九十]+)\s*关/);
+            out.mapTitle = ht.slice(0, 40);
+            out.mapIdx = hm ? cn2num(hm[1]) - 1 : -1;
           }
 
           const lis = Array.from(document.querySelectorAll('li[coursewaretype]'));
