@@ -45,6 +45,7 @@ public sealed class AccountRunner : IEngine
     private int _videoRetry;
     private int _stageLockTries;
     private string _stageLockName = "";
+    private int _studyNavTries;
     private readonly Dictionary<string, DateTime> _touched = new(StringComparer.Ordinal);
     private readonly HashSet<string> _doneCourses = new(StringComparer.Ordinal);
 
@@ -193,6 +194,36 @@ public sealed class AccountRunner : IEngine
             return;
         }
 
+        // 我的学习地图列表：自动点开“代理人在职教育必修课”那张卡
+        if (route.Contains("studyMapList"))
+        {
+            _studyNavTries = 0;
+            if (!Auto) { SetStatus("学习地图 · 待接管"); return; }
+            SetStatus("学习地图 · 正在打开地图");
+            if (Throttle("open-map", 15))
+            {
+                var clicked = await RunJsRet(JsOpenMap);
+                Log("MAP-OPEN " + clicked);
+            }
+            return;
+        }
+
+        // 首页等其它页面：自动回到上次的学习页，没有就自己开学习地图
+        if (Auto && Throttle("go-study", 25))
+        {
+            if (!string.IsNullOrEmpty(_studyUrl) && _studyNavTries < 3)
+            {
+                _studyNavTries++;
+                Log($"NAV 回到学习页（第 {_studyNavTries} 次）");
+                Navigate(_studyUrl);
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(_studyUrl)) { _studyUrl = ""; _studyNavTries = 0; }
+                Log("NAV 打开学习地图");
+                Navigate(PortalRoot + MapRoute);
+            }
+        }
         SetStatus("未在学习页 · " + route);
     }
 
@@ -571,6 +602,16 @@ public sealed class AccountRunner : IEngine
         try { await Web.CoreWebView2!.ExecuteScriptAsync(js); } catch (Exception ex) { Log("JS-ERR " + ex.Message); }
     }
 
+    private async Task<string> RunJsRet(string js)
+    {
+        try
+        {
+            var raw = await Web.CoreWebView2!.ExecuteScriptAsync(js);
+            return (raw ?? "").Trim('"');
+        }
+        catch (Exception ex) { Log("JS-ERR " + ex.Message); return "err"; }
+    }
+
     private async Task ClickAt(int x, int y)
     {
         var cdp = Web.CoreWebView2!;
@@ -618,6 +659,24 @@ public sealed class AccountRunner : IEngine
           window.__znMuteOn = false;
           document.querySelectorAll('video').forEach(v => { try { v.muted = false; v.volume = 1; } catch (e) {} });
           return 'mute-off';
+        })()
+        """;
+
+    private const string JsOpenMap = """
+        (() => {
+          const t = el => (el.innerText || '').replace(/\s+/g, ' ').trim();
+          const lis = Array.from(document.querySelectorAll('li')).filter(li => {
+            const s = t(li);
+            return /学习截止日期|进行中|未开始|已完成/.test(s) && s.length < 200;
+          });
+          if (!lis.length) return 'no-card';
+          const pick = lis.find(li => /代理人在职教育必修课/.test(t(li)))
+                    || lis.find(li => /进行中/.test(t(li)))
+                    || lis[0];
+          const r = pick.getBoundingClientRect();
+          const x = Math.round(r.x + r.width / 2), y = Math.round(r.y + r.height / 2);
+          pick.click();
+          return 'click ' + x + ',' + y + ' ' + t(pick).slice(0, 24);
         })()
         """;
 
