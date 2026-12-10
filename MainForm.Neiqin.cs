@@ -1159,6 +1159,12 @@ public sealed class MainForm : Form
         {
             await view.Runner.InitAsync(startUrl);
             view.Initialized = true;
+            // 外勤（代理人）账号：登录成功就自动开始学习，不必再点「恢复接管」
+            if (view.Runner.IsJunior && !_allAuto)
+            {
+                Log($"[{view.Runner.Name}] AUTO-START 外勤账号登录即自动开始学习");
+                SetAutoAll(true);
+            }
             view.Runner.Auto = _allAuto;
             await view.Runner.SetMutedAsync(_allMuted);
             // 自检开关：启动即跑一遍“停课 + 全局搜索课程”
