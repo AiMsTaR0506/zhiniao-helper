@@ -15,9 +15,9 @@
     <AssemblyName>ZhiNiaoAll</AssemblyName>
     <RootNamespace>ZhiNiaoRunner</RootNamespace>
     <ApplicationIcon>assets\app.ico</ApplicationIcon>
-    <Version>1.2.15</Version>
-    <FileVersion>1.2.15.0</FileVersion>
-    <AssemblyVersion>1.2.15.0</AssemblyVersion>
+    <Version>1.2.16</Version>
+    <FileVersion>1.2.16.0</FileVersion>
+    <AssemblyVersion>1.2.16.0</AssemblyVersion>
   </PropertyGroup>
 
   <ItemGroup>
