@@ -202,12 +202,11 @@ public sealed class AccountRunner : IEngine
             return;
         }
 
-        // 考试页：不代答、也不反复点，停下等人自己考
+        // 考试页：按本地题库自动作答 + 交卷（题库外的题只跳过标注，不乱选）
         if (route.Contains("examDetail"))
         {
-            SetStatus("到考试了 · 请在本窗口自己作答");
-            if (Throttle("exam-wait", 300))
-                Log($"EXAM-WAIT 遇到考试页（{route}），已停止自动操作，等待手动完成");
+            if (Auto) await HandleExamAsync(route);
+            else SetStatus("考试页 · 待接管");
             return;
         }
 
@@ -311,22 +310,12 @@ public sealed class AccountRunner : IEngine
 
         if (doneCount < required)
         {
-            // 考试类条目（如“销售能力资质等级(中级)考试”）不自动点，交给人工
-            var learnable = courses.Where(c => !c.Done && !c.Name.Contains("考试")).ToList();
+            // 已经交过卷的考试不再重复进（免得白白耗考试次数）
+            var learnable = courses
+                .Where(c => !c.Done && !(_examSubmitted.Contains(c.Name) && c.Name.Contains("考试")))
+                .ToList();
             var candidates = learnable.Where(c => !_doneCourses.Contains(c.Name)).ToList();
             if (candidates.Count == 0) candidates = learnable;
-
-            if (candidates.Count == 0)
-            {
-                var examPending = courses.Any(c => !c.Done && c.Name.Contains("考试"));
-                if (examPending)
-                {
-                    SetStatus($"{currentStage?.Name ?? "本关"} 有考试 · 请手动完成");
-                    if (Throttle("exam-pending|" + (currentStage?.Name ?? "?"), 300))
-                        Log($"STAGE-EXAM {currentStage?.Name} 本关只剩考试没做，等待手动考试");
-                    return;
-                }
-            }
 
             if (candidates.Count > 0)
             {
@@ -655,6 +644,307 @@ public sealed class AccountRunner : IEngine
         await cdp.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", $"{{\"type\":\"mousePressed\",\"x\":{x},\"y\":{y},\"button\":\"left\",\"buttons\":1,\"clickCount\":1}}");
         await Task.Delay(60);
         await cdp.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", $"{{\"type\":\"mouseReleased\",\"x\":{x},\"y\":{y},\"button\":\"left\",\"buttons\":0,\"clickCount\":1}}");
+    }
+
+    private readonly HashSet<string> _examSubmitted = new(StringComparer.Ordinal);
+    private readonly List<char> _examQueue = new();
+    private string _examStem = "";
+    private int _examIdx;
+    private DateTime _examAt = DateTime.MinValue;
+    private DateTime _examDoneAt = DateTime.MinValue;
+
+    // ---------------- 考试页：题库自动作答 ----------------
+
+    private const string JsExamProbe = """
+        (function () {
+          const vis = e => e && e.offsetParent !== null && e.getBoundingClientRect().width > 0;
+          const rc = e => { const r = e.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; };
+          const pick = t => {
+            const a = Array.from(document.querySelectorAll('button,[role="button"],span,div'))
+              .filter(e => e.children.length === 0 && (e.textContent || '').trim() === t && vis(e));
+            return a.length ? a[a.length - 1] : null;
+          };
+          const opts = [];
+          document.querySelectorAll('span[class*="single_ption"], span.jss806').forEach(e => {
+            const t = (e.textContent || '').trim();
+            if (/^[A-F]$/.test(t) && vis(e)) { const p = rc(e); const cls = (e.className || '').toString(); opts.push({ l: t, x: p.x, y: p.y, sel: /single_ption_no\s+\S/.test(cls) }); }
+          });
+          let dialog = null;
+          const dlgs = Array.from(document.querySelectorAll('[role="dialog"], .MuiDialog-root')).filter(vis);
+          if (dlgs.length) {
+            const d = dlgs[dlgs.length - 1];
+            ['确定', '确认', '提交', '是'].some(t => {
+              const b = Array.from(d.querySelectorAll('button,[role="button"],span')).filter(e => (e.textContent || '').trim() === t && vis(e)).pop();
+              if (b) { dialog = rc(b); return true; }
+              return false;
+            });
+          }
+          const findTxt = t => {
+            const a = Array.from(document.querySelectorAll('button,[role="button"],div,span'))
+              .filter(e => vis(e) && (e.textContent || '').replace(/\s+/g, '') === t);
+            return a.length ? a[a.length - 1] : null;
+          };
+          const bConfirm = findTxt('确认交卷'), bRecheck = findTxt('再检查一下');
+          const blanks = [];
+          Array.from(document.querySelectorAll('[class*="numberNo--"]')).forEach(e => {
+            const t = (e.textContent || '').trim();
+            if (!/^\d{1,2}$/.test(t) || !vis(e)) return;
+            const n = +t;
+            if (blanks.some(b => b.n === n)) return;
+            const bg = getComputedStyle(e).backgroundColor;
+            if (bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent') { const p = rc(e); blanks.push({ n: n, x: p.x, y: p.y }); }
+          });
+          const body = document.body ? document.body.innerText : '';
+          const m = body.match(/(\d+)\s*\/\s*(\d+)/);
+          let s = body;
+          if (m) { const i = body.indexOf(m[0]); if (i >= 0) s = body.substring(i + m[0].length); }
+          s = s.replace(/^\s*(单选题|多选题|判断题)/, '');
+          s = s.replace(/\n{2,}/g, '\n').replace(/\n/g, ' ');
+          let cut = -1;
+          ['A. ', 'A、', 'A：', 'A:'].forEach(k => { const i = s.indexOf(k); if (i >= 0 && (cut < 0 || i < cut)) cut = i; });
+          if (cut < 0) { const i = s.indexOf('答题卡'); if (i >= 0) cut = i; }
+          if (cut >= 0) s = s.substring(0, cut);
+          const bStart = pick('开始考试'), bNext = pick('下一题'), bSubmit = pick('交卷'), bRetry = pick('再考一次');
+          let st = s.trim();
+          st = st.replace(/\s+[A-F]$/, '').trim();
+          const ma = body.match(/已答：\s*(\d+)/), mu = body.match(/未答：\s*(\d+)/);
+          return {
+            stem: st.slice(0, 300),
+            idx: m ? +m[1] : 0, total: m ? +m[2] : 0,
+            ans: ma ? +ma[1] : -1, un: mu ? +mu[1] : -1,
+            opts: opts,
+            blanks: blanks,
+            answering: opts.length > 0 && body.indexOf('答题卡') >= 0,
+            detail: body.indexOf('剩余考试次数') >= 0,
+            start: bStart ? rc(bStart) : null,
+            retry: bRetry ? rc(bRetry) : null,
+            next: bNext ? rc(bNext) : null,
+            submit: bSubmit ? rc(bSubmit) : null,
+            confirm: bConfirm ? rc(bConfirm) : null,
+            recheck: bRecheck ? rc(bRecheck) : null,
+            dialog: dialog
+          };
+        })()
+        """;
+
+    private static Dictionary<string, string>? _bank;
+    private static Dictionary<string, string> Bank
+    {
+        get
+        {
+            if (_bank is not null) return _bank;
+            var d = new Dictionary<string, string>(StringComparer.Ordinal);
+            try
+            {
+                var asm = typeof(AccountRunner).Assembly;
+                var nm = asm.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("exam-bank.json", StringComparison.OrdinalIgnoreCase));
+                if (nm is not null)
+                    using (var st = asm.GetManifestResourceStream(nm))
+                    using (var sr = new StreamReader(st!))
+                    {
+                        var map = JsonSerializer.Deserialize<Dictionary<string, string>>(sr.ReadToEnd());
+                        if (map is not null) foreach (var kv in map) d[kv.Key] = kv.Value;
+                    }
+            }
+            catch { }
+            _bank = d;
+            return d;
+        }
+    }
+
+    private static string Clean(string s)
+    {
+        s = s.Replace('《', '<').Replace('》', '>').Replace('〈', '<').Replace('〉', '>')
+             .Replace('（', '(').Replace('）', ')').Replace('“', '"').Replace('”', '"');
+        s = Regex.Replace(s, @"\s+", " ").Trim();
+        s = Regex.Replace(s, @"\([^)]*\)", "").Trim();
+        s = Regex.Replace(s, @"[。？?.]+$", "").Trim();
+        return s;
+    }
+
+    private static string? FindExamAnswer(string stem)
+    {
+        var n = Clean(stem);
+        if (n.Length < 6) return null;
+        foreach (var kv in Bank)
+        {
+            var b = Clean(kv.Key);
+            if (b.Length < 6) continue;
+            if (n.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(n, StringComparison.Ordinal)) return kv.Value;
+            var np = Regex.Replace(n, @"[\p{P}\p{S}\s]+", "");
+            var bp = Regex.Replace(b, @"[\p{P}\p{S}\s]+", "");
+            if (np.Length >= 10 && (np.StartsWith(bp, StringComparison.Ordinal) || bp.StartsWith(np, StringComparison.Ordinal))) return kv.Value;
+            if (b.Length >= 15 && n.Contains(b[..15], StringComparison.Ordinal)) return kv.Value;
+        }
+        return null;
+    }
+
+    private async Task HandleExamAsync(string route)
+    {
+        var raw = await RunJsRet(JsExamProbe);
+        var json = (raw ?? "").Trim();
+        if (json.StartsWith("\"") && json.EndsWith("\""))
+        {
+            try { json = JsonSerializer.Deserialize<string>(json) ?? "{}"; } catch { json = "{}"; }
+        }
+        json = json.Replace("\\\"", "\"");
+        if (!json.StartsWith("{")) json = "{}";
+        if (json == "{}" && Throttle("exam-probe-raw", 30))
+            Log("EXAM-PROBE-RAW " + (raw.Length > 160 ? raw[..160] : raw));
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+
+        static int X(JsonElement e) => e.GetProperty("x").GetInt32();
+        static int Y(JsonElement e) => e.GetProperty("y").GetInt32();
+
+        var stem = root.TryGetProperty("stem", out var s) ? s.GetString() ?? "" : "";
+        var idx = root.TryGetProperty("idx", out var i) ? i.GetInt32() : 0;
+        var total = root.TryGetProperty("total", out var t) ? t.GetInt32() : 0;
+        var opts = new List<(string L, int X, int Y, bool Sel)>();
+        if (root.TryGetProperty("opts", out var oa) && oa.ValueKind == JsonValueKind.Array)
+            foreach (var o in oa.EnumerateArray())
+                opts.Add((o.GetProperty("l").GetString() ?? "", X(o), Y(o),
+                          o.TryGetProperty("sel", out var sv) && sv.ValueKind == JsonValueKind.True));
+
+        // 1) 开始考试 / 再考一次
+        if (root.TryGetProperty("start", out var st0) && st0.ValueKind == JsonValueKind.Object)
+        {
+            SetStatus($"考试 · 正在开始（{idx}/{total}）");
+            if (Throttle("exam-start", 15)) { await ClickAt(X(st0), Y(st0)); Log("EXAM-START 点击开始考试"); }
+            return;
+        }
+
+        if (root.TryGetProperty("retry", out var rt) && rt.ValueKind == JsonValueKind.Object
+            && !(root.TryGetProperty("answering", out var aw0) && aw0.ValueKind == JsonValueKind.True))
+        {
+            SetStatus("考试 · 正在进入答题（再考一次）");
+            if (Throttle("exam-retry", 30)) { await ClickAt(X(rt), Y(rt)); Log("EXAM-RETRY 点击再考一次"); }
+            return;
+        }
+
+        // 2) 交卷弹窗：还有未答就先回去补，全答完才确认交卷
+        var un = root.TryGetProperty("un", out var u0) ? u0.GetInt32() : -1;
+        if (root.TryGetProperty("confirm", out var cf) && cf.ValueKind == JsonValueKind.Object)
+        {
+            if (un > 0)
+            {
+                if (root.TryGetProperty("recheck", out var rc2) && rc2.ValueKind == JsonValueKind.Object && Throttle("exam-recheck", 6))
+                {
+                    await ClickAt(X(rc2), Y(rc2));
+                    Log($"EXAM-RECHECK 还有 {un} 题未答，先回去补");
+                }
+                return;
+            }
+            if (Throttle("exam-final", 8))
+            {
+                await ClickAt(X(cf), Y(cf));
+                Log($"EXAM-FINAL 确认交卷（{total} 题已全部作答）");
+                if (_currentCourse is not null) _examSubmitted.Add(_currentCourse);
+                _examDoneAt = DateTime.Now;
+            }
+            return;
+        }
+
+        // 3) 分批点击选项字母：只点“该选没选 / 不该选却选了”的那一个（点字母是切换，重复点会取消）
+        if (_examQueue.Count > 0)
+        {
+            if (!Throttle("exam-letter", 1)) return;
+            var ch = _examQueue[0];
+            _examQueue.RemoveAt(0);
+            await RunJs($"(function(){{var a=Array.from(document.querySelectorAll('span[class*=\"single_ption\"]')).filter(x=>(x.textContent||'').trim()==='{ch}');if(!a.length)return 'no';var t=a[a.length-1];t.click();return 'ok';}})()");
+            return;
+        }
+
+        // 4) 正常作答：按“已选 vs 应选”的差集逐字校正，已答对的题不会被动到
+        if (opts.Count > 0 && stem.Length > 3)
+        {
+            if (stem != _examStem)
+            {
+                _examStem = stem;
+                _examIdx = idx;
+                _examAt = DateTime.Now;
+                var ans0 = FindExamAnswer(stem);
+                if (ans0 is null)
+                {
+                    Log($"EXAM-NOMATCH 第 {idx} 题不在题库里：{stem[..Math.Min(40, stem.Length)]}");
+                    SetStatus($"考试 {idx}/{total} · 库里没有这题，已跳过");
+                    return;
+                }
+                Log($"EXAM-ANS 第 {idx} 题 -> {ans0}");
+                SetStatus($"考试 {idx}/{total} · 应选 {ans0}");
+            }
+
+            var ans = FindExamAnswer(stem);
+            if (ans is not null)
+            {
+                var want = ans.ToCharArray().ToHashSet();
+                var sel = opts.Where(o => o.Sel).Select(o => o.L[0]).ToHashSet();
+                var wrongPicked = sel.Where(c => !want.Contains(c)).ToList();
+                var missing = want.Where(c => !sel.Contains(c)).ToList();
+                if (wrongPicked.Count > 0 || missing.Count > 0)
+                {
+                    var target = wrongPicked.Count > 0 ? wrongPicked[0] : missing[0];
+                    await RunJs($"(function(){{var a=Array.from(document.querySelectorAll('span[class*=\"single_ption\"]')).filter(x=>(x.textContent||'').trim()==='{target}');if(!a.length)return 'no';var t=a[a.length-1];t.click();return 'ok';}})()");
+                    Log($"EXAM-FIX 第 {idx} 题 {target} -> {(wrongPicked.Count > 0 ? "取消" : "选中")}");
+                    await Task.Delay(600);
+                    return;
+                }
+            }
+
+            // 选项已与题库一致，等页面记录后翻下一题
+            if ((DateTime.Now - _examAt).TotalSeconds < 2) return;
+            var isLast = total > 0 && idx >= total;
+            if (!isLast && root.TryGetProperty("next", out var nx) && nx.ValueKind == JsonValueKind.Object)
+            {
+                if (Throttle("exam-next", 3)) { await ClickAt(X(nx), Y(nx)); Log($"EXAM-NEXT 第 {idx} 题已答，翻下一页"); }
+                return;
+            }
+
+            // 最后一题：还有漏答就从答题卡点回去补，全部答完再交卷
+            if (un > 0 && root.TryGetProperty("blanks", out var bl) && bl.ValueKind == JsonValueKind.Array && bl.GetArrayLength() > 0)
+            {
+                if (Throttle("exam-blank", 5))
+                {
+                    var b0 = bl[0];
+                    await ClickAt(X(b0), Y(b0));
+                    Log($"EXAM-BLANK 跳到第 {b0.GetProperty("n").GetInt32()} 题补答（剩 {un} 题未答）");
+                }
+                return;
+            }
+
+            if (root.TryGetProperty("submit", out var sb) && sb.ValueKind == JsonValueKind.Object)
+            {
+                if (Throttle("exam-submit", 10))
+                {
+                    await ClickAt(X(sb), Y(sb));
+                    Log($"EXAM-SUBMIT 交卷（共 {total} 题）");
+                }
+            }
+            else if (Throttle("exam-submit-nobtn", 30)) Log("EXAM-SUBMIT-NOBTN 没找到交卷按钮");
+            return;
+        }
+
+        // 4) 不在答题状态：只能是详情/结果页，确认已交卷后回关卡页
+        if (root.TryGetProperty("submit", out var sb2) && sb2.ValueKind == JsonValueKind.Object && Throttle("exam-submit2", 10))
+        {
+            await ClickAt(X(sb2), Y(sb2));
+            Log("EXAM-SUBMIT 交卷（未识别到题目）");
+            _examDoneAt = DateTime.Now;
+            return;
+        }
+
+        SetStatus("考试页 · 等待刷新");
+        if (root.TryGetProperty("detail", out var dt) && dt.ValueKind == JsonValueKind.True)
+        {
+            if (_examDoneAt == DateTime.MinValue) _examDoneAt = DateTime.Now;
+            if ((DateTime.Now - _examDoneAt).TotalSeconds > 12 && !string.IsNullOrEmpty(_studyUrl) && Throttle("exam-back", 120))
+            {
+                Log("EXAM-BACK 考试已结束，回关卡页刷新成绩");
+                Navigate(_studyUrl);
+            }
+        }
+        else if (Throttle("exam-idle", 15))
+            Log("EXAM-IDLE 考试页状态未识别，未做任何点击");
     }
 
     public async Task DumpStructureAsync()
