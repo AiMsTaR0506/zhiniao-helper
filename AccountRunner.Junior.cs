@@ -202,6 +202,15 @@ public sealed class AccountRunner : IEngine
             return;
         }
 
+        // 考试页：不代答、也不反复点，停下等人自己考
+        if (route.Contains("examDetail"))
+        {
+            SetStatus("到考试了 · 请在本窗口自己作答");
+            if (Throttle("exam-wait", 300))
+                Log($"EXAM-WAIT 遇到考试页（{route}），已停止自动操作，等待手动完成");
+            return;
+        }
+
         // 我的学习地图列表：自动点开“代理人在职教育必修课”那张卡
         if (route.Contains("studyMapList"))
         {
@@ -302,8 +311,22 @@ public sealed class AccountRunner : IEngine
 
         if (doneCount < required)
         {
-            var candidates = courses.Where(c => !c.Done && !_doneCourses.Contains(c.Name)).ToList();
-            if (candidates.Count == 0) candidates = courses.Where(c => !c.Done).ToList();
+            // 考试类条目（如“销售能力资质等级(中级)考试”）不自动点，交给人工
+            var learnable = courses.Where(c => !c.Done && !c.Name.Contains("考试")).ToList();
+            var candidates = learnable.Where(c => !_doneCourses.Contains(c.Name)).ToList();
+            if (candidates.Count == 0) candidates = learnable;
+
+            if (candidates.Count == 0)
+            {
+                var examPending = courses.Any(c => !c.Done && c.Name.Contains("考试"));
+                if (examPending)
+                {
+                    SetStatus($"{currentStage?.Name ?? "本关"} 有考试 · 请手动完成");
+                    if (Throttle("exam-pending|" + (currentStage?.Name ?? "?"), 300))
+                        Log($"STAGE-EXAM {currentStage?.Name} 本关只剩考试没做，等待手动考试");
+                    return;
+                }
+            }
 
             if (candidates.Count > 0)
             {
