@@ -2,7 +2,7 @@
 ; 编译：ISCC.exe installer.iss
 
 #define MyAppName "知鸟学习助手"
-#define MyAppVersion "1.2.19"
+#define MyAppVersion "1.2.20"
 #define MyAppExeName "ZhiNiaoAll.exe"
 #define MyAppPublisher "AiMsTaR0506"
 #define MyAppUrl "https://github.com/AiMsTaR0506/zhiniao-helper"
@@ -32,7 +32,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=no
 AllowNoIcons=yes
-VersionInfoVersion=1.2.19.0
+VersionInfoVersion=1.2.20.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} 安装程序
 VersionInfoProductName={#MyAppName}
