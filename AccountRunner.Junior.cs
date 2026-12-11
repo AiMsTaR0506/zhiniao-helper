@@ -762,21 +762,27 @@ public sealed class AccountRunner : IEngine
         return s;
     }
 
+    private static string Strip(string s) => Regex.Replace(s, @"[\p{P}\p{S}\s]+", "");
+
+    private static string _matchInfo = "";
+
     private static string? FindExamAnswer(string stem)
     {
-        var n = Clean(stem);
-        if (n.Length < 6) return null;
+        var n = Strip(stem);
+        if (n.Length < 8) return null;
+        string? best = null;
+        var bestScore = 0;
         foreach (var kv in Bank)
         {
-            var b = Clean(kv.Key);
-            if (b.Length < 6) continue;
-            if (n.StartsWith(b, StringComparison.Ordinal) || b.StartsWith(n, StringComparison.Ordinal)) return kv.Value;
-            var np = Regex.Replace(n, @"[\p{P}\p{S}\s]+", "");
-            var bp = Regex.Replace(b, @"[\p{P}\p{S}\s]+", "");
-            if (np.Length >= 10 && (np.StartsWith(bp, StringComparison.Ordinal) || bp.StartsWith(np, StringComparison.Ordinal))) return kv.Value;
-            if (b.Length >= 15 && n.Contains(b[..15], StringComparison.Ordinal)) return kv.Value;
+            var b = Strip(kv.Key);
+            if (b.Length < 8) continue;
+            var m = Math.Min(n.Length, b.Length);
+            var k = 0;
+            while (k < m && n[k] == b[k]) k++;
+            if (k < 12) continue;
+            if (k > bestScore) { bestScore = k; best = kv.Value; _matchInfo = k + "/" + b.Length + " " + (kv.Key.Length > 14 ? kv.Key[..14] : kv.Key); }
         }
-        return null;
+        return best;
     }
 
     private async Task HandleExamAsync(string route)
@@ -870,7 +876,7 @@ public sealed class AccountRunner : IEngine
                     SetStatus($"考试 {idx}/{total} · 库里没有这题，已跳过");
                     return;
                 }
-                Log($"EXAM-ANS 第 {idx} 题 -> {ans0}");
+                Log($"EXAM-ANS 第 {idx} 题 -> {ans0}  [匹配 {_matchInfo}]");
                 SetStatus($"考试 {idx}/{total} · 应选 {ans0}");
             }
 
